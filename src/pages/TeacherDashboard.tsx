@@ -6,14 +6,17 @@ import { collection, onSnapshot, updateDoc, doc, setDoc, deleteDoc } from 'fireb
 import { STORES } from '../config';
 import { calcLessonFee, calcUnlimitedHalfCommission, calcUpgradeForLessons, commissionRateText, formatMoney, getCurrentPeriodInfo, resolveTeacherCommission } from '../utils/commission';
 import { teacherBasePay } from '../utils/payroll';
+import { chooseFifoEnrollment, enrollmentDateLabel, instrumentOf, packageUsage, studentMatchesCategory } from '../utils/enrollmentBalance';
 import { canonicalStageLesson, countedStageLessonIds, lessonKindClass, lessonKindLabel, unlimitedPhase, unlimitedStageAmount } from '../utils/unlimitedStage';
 import { shortId, formatDate, formatDateDisplay } from '../utils/helpers';
 import type { Student, Enrollment, LessonRecord, ScheduleAppointment, LessonType, LeaveRecord, StoreId } from '../types';
 import TeacherLeavePanel from '../components/TeacherLeavePanel';
+import { ArchiveGap, FormalPackageRow, LessonPackageNote, sortedEnrollments, studentComputedRemaining, StudentCategoryFilter } from '../components/PackageDisplay';
+import type { StudentCategory } from '../utils/enrollmentBalance';
 import { isConfirmedLeaveDay, leaveCollection, leaveEnabledFor } from '../utils/leave';
 import {
   Calendar, Users, BookOpen, DollarSign, LogOut, Clock, CheckCircle, XCircle,
-  Plus, Music, ChevronLeft, ChevronRight, AlertCircle, Loader2, Building2, Gift, Trash2, Umbrella
+  Plus, Music, ChevronLeft, ChevronRight, AlertCircle, Loader2, Building2, Trash2, Umbrella
 } from 'lucide-react';
 
 type Tab = 'schedule' | 'students' | 'lessons' | 'salary' | 'leave';
@@ -213,6 +216,7 @@ export default function TeacherDashboard() {
   const [showAllSchedules, setShowAllSchedules] = useState(false);
 const [filterCourseType, setFilterCourseType] = useState('all');
 const [studentSearch, setStudentSearch] = useState('');
+const [studentCategory, setStudentCategory] = useState<StudentCategory>('all');
 
 const displaySchedules = showAllSchedules
   ? schedules
@@ -233,13 +237,21 @@ const daySchedules = schedules.filter(s => s.date === today);
     if (!enrollment) return;
 
     const isFormal = showDeduct.type === 'formal';
-    if (isFormal && enrollment.formalLessons <= 0) {
-      alert('该课程正式课时已用完！');
+    const usage = packageUsage(enrollment, lessons);
+    if (isFormal && usage.formalOpen <= 0) {
+      alert('该报名没有可再消的正式课时');
       return;
     }
-    if (!isFormal && enrollment.giftedLessons <= 0) {
-      alert('该课程赠送课时已用完！');
+    if (!isFormal && usage.giftedOpen <= 0) {
+      alert('该报名没有可再消的赠送课时');
       return;
+    }
+    if (isFormal && !enrollment.isUnlimited && enrollment.courseType !== 'unlimited') {
+      const choice = chooseFifoEnrollment(enrollments, lessons, enrollment.studentId, enrollment.course);
+      if (choice.enrollment?.id !== enrollment.id) {
+        alert('还有更早的同课程套餐未用完，请先消旧套餐');
+        return;
+      }
     }
 
     // 根据该报名所在考核周期的总营收计算实际档位（周期内动态升级，跨周期后锁定）
@@ -306,12 +318,19 @@ const daySchedules = schedules.filter(s => s.date === today);
       setAlertMsg('老师资料未加载，请稍后重试');
       return;
     }
-    // 标记已签到
+    // 同一学生、同一课程，签到只消最早且仍有剩余的套餐。
+    const choice = chooseFifoEnrollment(enrollments, lessons, s.studentId, s.course);
     const colRef = collection(db, `schedules_${storeId}`);
     await updateDoc(doc(colRef, scheduleId), { checkedIn: true } as any);
 
-    // 自动创建消课记录（正式课）
-    const enrollment = enrollments.find(e => e.studentId === s.studentId && e.status === 'active');
+    const enrollment = choice.enrollment;
+    if (!enrollment) {
+      const family = instrumentOf(s.course) || '该课程';
+      setAlertMsg(choice.ambiguousCourses.length > 0
+        ? `已签到。${family}还有多门报名有剩余（${choice.ambiguousCourses.join('、')}），请在我的学生里点对应的消正式课，未自动消课。`
+        : '已签到。没有仍剩正式课时的同课程报名，未自动消课。');
+      return;
+    }
     if (enrollment) {
       // 根据该报名所在考核周期的总营收计算实际档位
       const periodKey = enrollment.commissionPeriod;
@@ -338,7 +357,8 @@ const daySchedules = schedules.filter(s => s.date === today);
       };
       const lessonCol = collection(db, `lessons_${storeId}`);
       await setDoc(doc(lessonCol, lessonData.id), lessonData);
-      setAlertMsg(`已签到并创建消课记录`);
+      const usage = packageUsage(enrollment, lessons);
+      setAlertMsg(`已签到，消课记在${enrollmentDateLabel(enrollment.enrollmentDate)} · ${enrollment.course}（锁定${commissionRateText(periodTier)}，剩余${usage.formalRemaining}/${usage.formalPack}节，${formatMoney(lessonFee)}/节）`);
     }
   };
 
@@ -749,127 +769,92 @@ const daySchedules = schedules.filter(s => s.date === today);
         {/* ========== 学生 Tab ========== */}
         {tab === 'students' && (
           <div className="space-y-3">
-            <div className="flex justify-between items-center">
-              <span className="text-xs text-slate-400">{students.length} 个学生</span>
-              <input className="px-2 py-1 bg-slate-50 border rounded-lg text-xs outline-none w-32 ml-2"
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-xs text-slate-400 shrink-0">{students.filter(s => s.name.includes(studentSearch) && studentMatchesCategory(enrollments, s.id, studentCategory)).length} 个学生</span>
+              <input className="px-2 py-1 bg-slate-50 border rounded-lg text-xs outline-none w-32"
                 placeholder="搜索学生..." value={studentSearch}
                 onChange={e => setStudentSearch(e.target.value)} />
               <button onClick={() => setShowAddStudent(true)}
-                className="flex items-center gap-1 px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-medium">
+                className="flex items-center gap-1 px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-medium shrink-0">
                 <Plus size={14} /> 添加学生
               </button>
             </div>
+            <StudentCategoryFilter value={studentCategory} onChange={setStudentCategory} />
             {students.length === 0 ? (
               <div className="text-center py-12 text-slate-400">
                 <Users size={48} className="mx-auto mb-3 text-slate-200" />
                 <p className="text-sm">暂无学生，点击上方按钮添加</p>
               </div>
+            ) : students.filter(s => s.name.includes(studentSearch) && studentMatchesCategory(enrollments, s.id, studentCategory)).length === 0 ? (
+              <div className="text-center py-8 text-sm text-slate-400">没有符合筛选的学生</div>
             ) : (
-              students.filter(s => s.name.includes(studentSearch)).map(stu => {
-                const listed = enrollments.filter(e => e.studentId === stu.id && (e.status === 'active' || e.status === 'completed'));
-                const stuEnrollments = listed.filter(e => e.status === 'active');
+              students.filter(s => s.name.includes(studentSearch) && studentMatchesCategory(enrollments, s.id, studentCategory)).map(stu => {
+                const listed = sortedEnrollments(enrollments.filter(e => e.studentId === stu.id && (e.status === 'active' || e.status === 'completed')));
                 return (
                   <div key={stu.id} className="bg-white rounded-xl p-4 border border-slate-200 shadow-sm">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-start justify-between gap-2">
                       <div>
                         <h3 className="font-medium text-slate-800">{stu.name}</h3>
-                        <div className="flex gap-3 mt-1 text-xs text-slate-500">
-                          <span>正式课剩余: <strong className="text-indigo-600">{stu.formalLessons}</strong> 节</span>
-                          {stu.giftedLessons > 0 && <span>赠送剩余: <strong className="text-emerald-600">{stu.giftedLessons}</strong> 节</span>}
+                        <div className="mt-1 text-xs text-slate-500">
+                          <ArchiveGap stored={stu.formalLessons} computed={studentComputedRemaining(enrollments, lessons, stu.id)} />
+                          {stu.giftedLessons > 0 && <span className="text-slate-500"> · 赠送档案 {stu.giftedLessons} 节</span>}
                         </div>
-                        <div className="flex items-center gap-1 mt-1">
-                          {listed.length === 0 ? (
-                            <span className="text-[10px] bg-slate-100 text-slate-400 px-1.5 py-0.5 rounded">未报名</span>
-                          ) : listed.map(e => {
-                            const phase = e.isUnlimited ? unlimitedPhase(e, lessons) : null;
-                            return (
-                              <span key={e.id} className={`text-[10px] px-1.5 py-0.5 rounded mr-1 ${e.isUnlimited ? 'bg-amber-50 text-amber-600' : 'bg-blue-50 text-blue-600'}`}>
-                                {e.isUnlimited ? '♾️' : '📋'} {e.course} <span className="opacity-60">({formatDateDisplay(e.enrollmentDate)})</span>
-                                {(phase === 'half-done' || phase === 'close-pending') && <span className="ml-1 font-medium text-emerald-700">课时过半</span>}
-                                {(phase === 'closed' || (!e.isUnlimited && e.status === 'completed')) && <span className="ml-1 font-medium">已结课</span>}
-                              </span>
-                            );
-                          })}
-                        </div>
-                        {listed.length > 0 && (
-                          <div className="mt-2 space-y-1">
-                            {listed.map(e => {
-                              const phase = e.isUnlimited ? unlimitedPhase(e, lessons) : null;
-                              return (
-                              <div key={e.id} className="text-xs text-slate-400 bg-slate-50 px-2 py-1 rounded inline-block mr-1">
-                                📅 {formatDateDisplay(e.enrollmentDate)} · {e.course} · 锁定{(() => {
-                                  const periodRev = enrollments.filter(en => en.commissionPeriod === e.commissionPeriod && en.teacherId === teacherId).reduce((s, en) => s + en.price, 0);
-                                  return commissionRateText(commissionFor(periodRev));
-                                })()}
-                                {e.isUnlimited && <span className="ml-1 text-amber-500">[无限课时]</span>}
-                                {(phase === 'half-done' || phase === 'close-pending') && <span className="ml-1 text-emerald-700 font-medium">课时过半</span>}
-                                {(phase === 'closed' || (!e.isUnlimited && e.status === 'completed')) && <span className="ml-1 font-medium text-slate-600">已结课</span>}
-                              </div>
-                              );
-                            })}
-                          </div>
-                        )}
                       </div>
-                      <div className="flex gap-1">
-                        {/* 正式课消课 */}
-                        {stuEnrollments.map(e => (
-                          <React.Fragment key={e.id}>
-                            {e.formalLessons > 0 && (
-                              <button onClick={() => setShowDeduct({ studentId: stu.id, enrollmentId: e.id, studentName: stu.name, course: e.course, type: 'formal' })}
-                                className="text-xs bg-indigo-50 text-indigo-600 px-2 py-1 rounded hover:bg-indigo-100">
-                                消正式课
-                              </button>
-                            )}
-                            {e.giftedLessons > 0 && (
-                              <button onClick={() => setShowDeduct({ studentId: stu.id, enrollmentId: e.id, studentName: stu.name, course: e.course, type: 'gifted' })}
-                                className="text-xs bg-emerald-50 text-emerald-600 px-2 py-1 rounded hover:bg-emerald-100">
-                                <Gift size={10} className="inline" /> 赠送消课
-                              </button>
-                            )}
-                            {e.isUnlimited && (() => {
-                              const phase = unlimitedPhase(e, lessons);
-                              if (phase === 'half-pending') {
-                                return <span className="text-[10px] bg-amber-100 text-amber-600 px-2 py-1 rounded">⏳ 过半申请审核中</span>;
-                              }
-                              if (phase === 'close-pending') {
-                                return (
-                                  <>
-                                    <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-1 rounded">课时过半</span>
-                                    <span className="text-[10px] bg-amber-100 text-amber-600 px-2 py-1 rounded">⏳ 结课申请审核中</span>
-                                  </>
-                                );
-                              }
-                              if (phase === 'closed') {
-                                return <span className="text-[10px] bg-slate-200 text-slate-600 px-2 py-1 rounded">已结课</span>;
-                              }
-                              if (phase === 'half-done') {
-                                return (
-                                  <>
-                                    <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-1 rounded">课时过半</span>
-                                    <button onClick={() => submitUnlimitedStage(e, 'close')}
-                                      className="text-xs bg-rose-50 text-rose-600 px-2 py-1 rounded hover:bg-rose-100">
-                                      申请结课
-                                    </button>
-                                  </>
-                                );
-                              }
-                              return (
-                                <button onClick={() => submitUnlimitedStage(e, 'half')}
-                                  className="text-xs bg-amber-50 text-amber-600 px-2 py-1 rounded hover:bg-amber-100">
-                                  标记课程过半
-                                </button>
-                              );
-                            })()}
-                          </React.Fragment>
-                        ))}
-                        <button onClick={() => {
-                          setEnrollForm({ ...enrollForm, studentId: stu.id, studentName: stu.name });
-                          setShowAddEnrollment(true);
-                        }} className="text-xs bg-purple-50 text-purple-600 px-2 py-1 rounded hover:bg-purple-100">
-                          <Plus size={10} className="inline mr-0.5" />报名
-                        </button>
-                      </div>
+                      <button onClick={() => {
+                        setEnrollForm({ ...enrollForm, studentId: stu.id, studentName: stu.name });
+                        setShowAddEnrollment(true);
+                      }} className="text-xs bg-purple-50 text-purple-600 px-2 py-1 rounded hover:bg-purple-100 shrink-0">
+                        <Plus size={10} className="inline mr-0.5" />报名
+                      </button>
                     </div>
+                    {listed.length === 0 ? (
+                      <div className="text-[10px] bg-slate-100 text-slate-400 px-1.5 py-0.5 rounded inline-block mt-2">未报名</div>
+                    ) : (
+                      <div className="mt-2 space-y-2">
+                        {listed.map(e => (
+                          <FormalPackageRow
+                            key={e.id}
+                            enrollment={e}
+                            enrollments={enrollments}
+                            lessons={lessons}
+                            teacher={teacherProfile}
+                            onDeductFormal={() => setShowDeduct({ studentId: stu.id, enrollmentId: e.id, studentName: stu.name, course: e.course, type: 'formal' })}
+                            onDeductGifted={() => setShowDeduct({ studentId: stu.id, enrollmentId: e.id, studentName: stu.name, course: e.course, type: 'gifted' })}
+                            extra={e.status === 'active' && e.isUnlimited ? (
+                              <div className="mt-2 flex flex-wrap gap-1">
+                                {(() => {
+                                  const phase = unlimitedPhase(e, lessons);
+                                  if (phase === 'half-pending') return <span className="text-[10px] bg-amber-100 text-amber-600 px-2 py-1 rounded">⏳ 过半申请审核中</span>;
+                                  if (phase === 'close-pending') {
+                                    return (
+                                      <>
+                                        <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-1 rounded">课时过半</span>
+                                        <span className="text-[10px] bg-amber-100 text-amber-600 px-2 py-1 rounded">⏳ 结课申请审核中</span>
+                                      </>
+                                    );
+                                  }
+                                  if (phase === 'closed') return <span className="text-[10px] bg-slate-200 text-slate-600 px-2 py-1 rounded">已结课</span>;
+                                  if (phase === 'half-done') {
+                                    return (
+                                      <>
+                                        <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-1 rounded">课时过半</span>
+                                        <button onClick={() => submitUnlimitedStage(e, 'close')} className="text-xs bg-rose-50 text-rose-600 px-2 py-1 rounded hover:bg-rose-100">申请结课</button>
+                                      </>
+                                    );
+                                  }
+                                  return <button onClick={() => submitUnlimitedStage(e, 'half')} className="text-xs bg-amber-50 text-amber-600 px-2 py-1 rounded hover:bg-amber-100">标记课程过半</button>;
+                                })()}
+                              </div>
+                            ) : e.isUnlimited ? (
+                              <div className="mt-1 text-[10px] text-slate-500">
+                                {(unlimitedPhase(e, lessons) === 'half-done' || unlimitedPhase(e, lessons) === 'close-pending') && '课时过半'}
+                                {unlimitedPhase(e, lessons) === 'closed' && '已结课'}
+                              </div>
+                            ) : null}
+                          />
+                        ))}
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -888,8 +873,8 @@ const daySchedules = schedules.filter(s => s.date === today);
             ) : (
               [...lessons].sort((a, b) => b.createdAt - a.createdAt).map(l => {
                 // 实时重算课时费（不依赖 Firestore 存储的旧数据）
+                const en = enrollments.find(e => e.id === l.enrollmentId);
                 const correctAmount = (() => {
-                  const en = enrollments.find(e => e.id === l.enrollmentId);
                   if (l.type === 'half' || l.type === 'close') {
                     if (tier.fixed && en) return calcUnlimitedHalfCommission(en.price, tier.rate);
                     return l.commissionAmount || 0;
@@ -902,8 +887,8 @@ const daySchedules = schedules.filter(s => s.date === today);
                   return calcLessonFee(en.price, commissionFor(eTotal).rate, en.formalLessons);
                 })();
                 return (
-                <div key={l.id} className="bg-white rounded-xl p-3 border border-slate-200 flex items-center justify-between">
-                  <div>
+                <div key={l.id} className="bg-white rounded-xl p-3 border border-slate-200 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="font-medium text-sm">{l.studentName}</span>
                       <span className="text-xs text-slate-400">{l.course}</span>
@@ -912,6 +897,14 @@ const daySchedules = schedules.filter(s => s.date === today);
                       </span>
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">{formatDateDisplay(l.date)}</div>
+                    <LessonPackageNote
+                      lesson={l}
+                      enrollment={en}
+                      enrollments={enrollments}
+                      lessons={lessons}
+                      teacher={teacherProfile}
+                      formulaFee={correctAmount}
+                    />
                   </div>
                   <div className="flex items-center gap-2">
                     {correctAmount > 0 && <span className="text-xs text-indigo-600">+{formatMoney(correctAmount)}</span>}
@@ -1015,8 +1008,21 @@ const daySchedules = schedules.filter(s => s.date === today);
             <h3 className="font-bold text-slate-800 mb-2">确认消课</h3>
             <div className="space-y-2 mb-4 text-sm">
               <p>学生：{showDeduct.studentName}</p>
-              <p>课程：{showDeduct.course}</p>
               <p>类型：{showDeduct.type === 'formal' ? '正式课时' : '赠送课时'}</p>
+              {(() => {
+                const enrollment = enrollments.find(e => e.id === showDeduct.enrollmentId);
+                if (!enrollment) return <p>课程：{showDeduct.course}</p>;
+                const usage = packageUsage(enrollment, lessons);
+                const quote = resolveTeacherCommission(teacherProfile, enrollments.filter(en => en.teacherId === teacherId && en.commissionPeriod === enrollment.commissionPeriod).reduce((s, en) => s + en.price, 0));
+                const fee = showDeduct.type === 'formal' ? calcLessonFee(enrollment.price, quote.rate, enrollment.formalLessons) : 0;
+                return (
+                  <div className="bg-slate-50 rounded-xl p-3 text-xs text-slate-700 leading-5">
+                    <div>{enrollmentDateLabel(enrollment.enrollmentDate)} · {enrollment.course}</div>
+                    <div>锁定 {commissionRateText(quote)} · {enrollment.formalLessons}节套餐</div>
+                    <div>剩余 {showDeduct.type === 'formal' ? usage.formalRemaining : usage.giftedRemaining} 节{fee > 0 ? ` · ${formatMoney(fee)}/节` : ''}</div>
+                  </div>
+                );
+              })()}
             </div>
             {showDeduct.type === 'formal' && (
               <div className="bg-indigo-50 p-3 rounded-xl mb-4">

@@ -6,10 +6,13 @@ import { collection, onSnapshot, addDoc, updateDoc, doc, deleteDoc, setDoc } fro
 import { STORES, getStore } from '../config';
 import { calcLessonFee, calcUnlimitedHalfCommission, calcUpgradeForLessons, commissionRateText, getCurrentPeriodInfo, formatMoney, resolveTeacherCommission } from '../utils/commission';
 import { teacherBasePay } from '../utils/payroll';
+import { formalPackageSummary, lockedQuote, lockedRateText, nextFormalFee, packageUsage, studentMatchesCategory } from '../utils/enrollmentBalance';
+import type { StudentCategory } from '../utils/enrollmentBalance';
 import { countedStageLessonIds, lessonKindClass, lessonKindLabel, unlimitedPhase } from '../utils/unlimitedStage';
 import { shortId, formatDate, formatDateDisplay } from '../utils/helpers';
 import type { Teacher, Student, Enrollment, LessonRecord, ScheduleAppointment, LeaveRecord } from '../types';
 import DataBoard from '../components/DataBoard';
+import { ArchiveGap, LessonPackageNote, sortedEnrollments, studentComputedRemaining, StudentCategoryFilter } from '../components/PackageDisplay';
 import ManagerLeavePanel from '../components/ManagerLeavePanel';
 import { storeMatchesFilter } from '../utils/leave';
 import {
@@ -50,6 +53,7 @@ export default function ManagerDashboard() {
   const [studentForm, setStudentForm] = useState({ name: '', phone: '', teacherId: '', storeId: 'dongguan' as string, note: '' });
   const [enrollmentForm, setEnrollmentForm] = useState({ studentId: '', studentName: '', course: '', courseType: 'fixed' as string, price: '', teacherId: '', storeId: 'dongguan' as string, formalLessons: '', giftedLessons: '0', isUnlimited: 'false' as string });
   const [searchTerm, setSearchTerm] = useState('');
+  const [archiveCategory, setArchiveCategory] = useState<StudentCategory>('all');
   const [selectedStudent, setSelectedStudent] = useState<string | null>(null);
   const [editEnrollment, setEditEnrollment] = useState<string | null>(null);
   const [editPrice, setEditPrice] = useState('');
@@ -698,7 +702,7 @@ export default function ManagerDashboard() {
         {/* ========== 学生档案 ========== */}
         {tab === 'students' && (
           <div>
-            <div className="flex justify-between items-center mb-4">
+            <div className="flex justify-between items-center mb-3 gap-2">
               <div className="flex items-center gap-2">
                 <h2 className="font-bold text-sm">学生档案</h2>
                 <div className="relative">
@@ -712,8 +716,11 @@ export default function ManagerDashboard() {
                 <Plus size={14} /> 添加学生
               </button>
             </div>
+            <div className="mb-3">
+              <StudentCategoryFilter value={archiveCategory} onChange={setArchiveCategory} />
+            </div>
             <div className="space-y-2">
-              {students.filter(s => (storeFilter === 'all' || s.storeId === storeFilter) && s.name.includes(searchTerm)).map(stu => (
+              {students.filter(s => (storeFilter === 'all' || s.storeId === storeFilter) && s.name.includes(searchTerm) && studentMatchesCategory(enrollments, s.id, archiveCategory)).map(stu => (
                 <div key={stu.id} onClick={() => setSelectedStudent(stu.id)} className="bg-white rounded-xl p-4 border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition-colors">
                   <div className="flex items-center justify-between">
                     <div>
@@ -724,24 +731,36 @@ export default function ManagerDashboard() {
                         </span>
                         <span className="text-xs text-slate-400">{teachers.find(t => t.id === stu.teacherId)?.name}老师</span>
                       </div>
-                      <div className="flex gap-3 mt-1 text-xs text-slate-500">
-                        <span>正式课: <strong className="text-indigo-600">{stu.formalLessons}</strong> 节</span>
-                        <span>赠送: <strong className="text-emerald-600">{stu.giftedLessons}</strong> 节</span>
-                        {stu.phone && <span>📞 {stu.phone}</span>}
+                      <div className="mt-1 text-xs text-slate-500">
+                        <ArchiveGap stored={stu.formalLessons} computed={studentComputedRemaining(enrollments, lessons, stu.id)} />
+                        <span> · 赠送档案 {stu.giftedLessons} 节</span>
+                        {stu.phone && <span> · 📞 {stu.phone}</span>}
                       </div>
-                      <div className="flex items-center gap-1 mt-1">
+                      <div className="mt-2 space-y-1">
                         {(() => {
-                          const enrolled = enrollments.filter(e => e.studentId === stu.id);
+                          const enrolled = sortedEnrollments(enrollments.filter(e => e.studentId === stu.id));
                           if (enrolled.length === 0) return <span className="text-[10px] bg-slate-100 text-slate-400 px-1.5 py-0.5 rounded">未报名</span>;
                           return enrolled.map(e => {
+                            const teacher = teachers.find(t => t.id === e.teacherId);
+                            const usage = packageUsage(e, lessons);
+                            const quote = lockedQuote(e, enrollments, teacher);
                             const phase = e.isUnlimited ? unlimitedPhase(e, lessons) : null;
+                            const summary = e.isUnlimited
+                              ? `${e.course} · 无限课时 · 锁定 ${lockedRateText(e, enrollments, teacher)}`
+                              : formalPackageSummary({
+                                enrollmentDate: e.enrollmentDate,
+                                course: e.course,
+                                rateText: lockedRateText(e, enrollments, teacher),
+                                remaining: usage.formalRemaining,
+                                pack: usage.formalPack,
+                                feeText: formatMoney(nextFormalFee(Number(e.price) || 0, quote.rate, Number(e.formalLessons) || 0)),
+                              });
                             return (
-                            <span key={e.id} className={`text-[10px] px-1.5 py-0.5 rounded mr-1 ${e.isUnlimited ? 'bg-amber-50 text-amber-600' : 'bg-blue-50 text-blue-600'}`}>
-                              {e.isUnlimited ? '♾️' : '📋'} {e.course} <span className="opacity-60">({formatDateDisplay(e.enrollmentDate)})</span>
-                              {(phase === 'half-done' || phase === 'close-pending') && <span className="ml-1 font-medium">课时过半</span>}
-                              {phase === 'closed' && <span className="ml-1 font-medium">已结课</span>}
-                              {!e.isUnlimited && e.status === 'completed' && <span className="ml-1">已结课</span>}
-                            </span>
+                              <div key={e.id} className="text-[11px] text-slate-600">
+                                {summary}
+                                {(phase === 'half-done' || phase === 'close-pending') && <span className="ml-1 text-emerald-700">课时过半</span>}
+                                {(phase === 'closed' || (!e.isUnlimited && e.status === 'completed')) && <span className="ml-1">已结课</span>}
+                              </div>
                             );
                           });
                         })()}
@@ -837,8 +856,8 @@ export default function ManagerDashboard() {
                 .sort((a, b) => b.createdAt - a.createdAt).map(l => {
                 // 实时重算课时费（不依赖 Firestore 存储的旧数据）
                 const lessonTeacher = teachers.find(t => t.id === l.teacherId);
+                const en = enrollments.find(e => e.id === l.enrollmentId);
                 const correctAmount = (() => {
-                  const en = enrollments.find(e => e.id === l.enrollmentId);
                   if (l.type === 'half' || l.type === 'close') {
                     const quote = resolveTeacherCommission(lessonTeacher, 0);
                     if (quote.fixed && en) return calcUnlimitedHalfCommission(en.price, quote.rate);
@@ -853,9 +872,9 @@ export default function ManagerDashboard() {
                 })();
                 const shownCommission = correctAmount > 0 ? correctAmount : (l.commissionAmount || 0);
                 return (
-                <div key={l.id} className="bg-white rounded-xl p-3 border border-slate-200 flex items-center justify-between">
-                  <div>
-                    <div className="flex items-center gap-2">
+                <div key={l.id} className={`bg-white rounded-xl p-3 border flex items-start justify-between gap-2 ${l.status === 'pending' ? 'border-amber-300' : 'border-slate-200'}`}>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-medium text-sm">{l.studentName}</span>
                       <span className="text-xs text-slate-400">{l.course}</span>
                       <span className={`text-[10px] px-1.5 py-0.5 rounded ${lessonKindClass(l.type)}`}>
@@ -869,8 +888,16 @@ export default function ManagerDashboard() {
                       {lessonTeacher?.name}老师 · {l.date}
                       {shownCommission > 0 && ` · 提成${formatMoney(shownCommission)}`}
                     </div>
+                    <LessonPackageNote
+                      lesson={l}
+                      enrollment={en}
+                      enrollments={enrollments}
+                      lessons={lessons}
+                      teacher={lessonTeacher}
+                      formulaFee={correctAmount}
+                    />
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 shrink-0">
                     {l.status === 'pending' && (
                       <>
                         <button onClick={() => handleApproveLesson(l.id)}
@@ -1129,13 +1156,14 @@ export default function ManagerDashboard() {
       {selectedStudent && (() => {
         const stu = students.find(s => s.id === selectedStudent);
         if (!stu) return null;
-        const stuEnroll = enrollments.filter(e => e.studentId === stu.id);
+        const stuEnroll = sortedEnrollments(enrollments.filter(e => e.studentId === stu.id));
         const stuLessons = lessons.filter(l => l.studentId === stu.id);
         const totalFormal = stuEnroll.reduce((s, e) => s + e.formalLessons, 0);
         const usedLessons = stuLessons.filter(l => l.status === 'approved' && l.type === 'formal').length;
+        const computedRemaining = studentComputedRemaining(enrollments, lessons, stu.id);
         return (
           <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center z-50 p-4" onClick={() => setSelectedStudent(null)}>
-            <div className="bg-white rounded-2xl p-5 w-full max-w-md shadow-xl max-h-[80vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+            <div className="bg-white rounded-2xl p-5 w-full max-w-lg shadow-xl max-h-[80vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
               <div className="flex items-center justify-between mb-4">
                 <h3 className="font-bold text-lg">{stu.name}</h3>
                 <button onClick={() => setSelectedStudent(null)} className="text-slate-400 hover:text-slate-600">✕</button>
@@ -1145,13 +1173,28 @@ export default function ManagerDashboard() {
               </div>
               <div className="grid grid-cols-2 gap-2 mb-4 text-center text-xs">
                 <div className="bg-indigo-50 rounded-xl py-3"><div className="text-lg font-bold text-indigo-700">{totalFormal}</div><div className="text-indigo-500">总课时</div></div>
-                <div className="bg-green-50 rounded-xl py-3"><div className="text-lg font-bold text-green-700">{stu.formalLessons}</div><div className="text-green-500">剩余正式</div></div>
+                <div className="bg-green-50 rounded-xl py-3"><div className="text-lg font-bold text-green-700">{computedRemaining}</div><div className="text-green-500">按消课剩余</div></div>
                 <div className="bg-amber-50 rounded-xl py-3"><div className="text-lg font-bold text-amber-700">{usedLessons}</div><div className="text-amber-500">已上课</div></div>
                 <div className="bg-purple-50 rounded-xl py-3"><div className="text-lg font-bold text-purple-700">{stu.giftedLessons}</div><div className="text-purple-500">赠送剩余</div></div>
               </div>
+              {stu.formalLessons !== computedRemaining && (
+                <p className="text-[11px] text-amber-700 mb-3">档案记录剩余 {stu.formalLessons} 节，按各报名已通过消课计算为 {computedRemaining} 节。未改档案。</p>
+              )}
               <h4 className="font-bold text-sm mb-2">📋 报名记录</h4>
               <div className="space-y-2">
-                {stuEnroll.map(e => (
+                {stuEnroll.map(e => {
+                  const teacher = teachers.find(t => t.id === e.teacherId);
+                  const usage = packageUsage(e, lessons);
+                  const quote = lockedQuote(e, enrollments, teacher);
+                  const summary = formalPackageSummary({
+                    enrollmentDate: e.enrollmentDate,
+                    course: e.course,
+                    rateText: lockedRateText(e, enrollments, teacher),
+                    remaining: usage.formalRemaining,
+                    pack: usage.formalPack,
+                    feeText: formatMoney(nextFormalFee(Number(e.price) || 0, quote.rate, Number(e.formalLessons) || 0)),
+                  });
+                  return (
                   <div key={e.id} className="bg-slate-50 rounded-xl p-3 border border-slate-100">
                     <div className="flex items-start justify-between">
                       <div className="flex-1">
@@ -1162,7 +1205,7 @@ export default function ManagerDashboard() {
                           {e.isUnlimited && unlimitedPhase(e, lessons) === 'closed' && <span className="text-[10px] bg-slate-200 px-1.5 py-0.5 rounded">已结课</span>}
                           {!e.isUnlimited && e.status === 'completed' && <span className="text-[10px] bg-slate-200 px-1.5 py-0.5 rounded">已结课</span>}
                         </div>
-                        <div className="text-xs text-slate-400 mt-0.5">📅 {formatDateDisplay(e.enrollmentDate)} · ¥{e.price} · 锁定{(() => { const periodRev = enrollments.filter(en => en.commissionPeriod === e.commissionPeriod && en.teacherId === e.teacherId).reduce((s, en) => s + en.price, 0); const teacher = teachers.find(t => t.id === e.teacherId); return commissionRateText(resolveTeacherCommission(teacher, periodRev)); })()} · {e.formalLessons}节正式+{e.giftedLessons}节赠送 · {teachers.find(t => t.id === e.teacherId)?.name}老师</div>
+                        <div className="text-xs text-slate-600 mt-1 leading-5">{summary}{usage.giftedPack > 0 ? ` · 赠送剩余 ${usage.giftedRemaining}/${usage.giftedPack}` : ''} · {teachers.find(t => t.id === e.teacherId)?.name}老师</div>
                         {editEnrollment === e.id ? (
                           <div className="flex flex-wrap items-center gap-1 mt-1">
                             <input className="w-16 px-1.5 py-0.5 text-xs border rounded" value={editPrice} onChange={e2=>setEditPrice(e2.target.value)} placeholder="金额" />
@@ -1187,21 +1230,36 @@ export default function ManagerDashboard() {
                       </div>
                     </div>
                   </div>
-                ))}
+                );
+                })}
                 {stuEnroll.length === 0 && <p className="text-xs text-slate-400 py-4 text-center">暂无报名记录</p>}
               </div><h4 className="font-bold text-sm mt-4 mb-2">📖 消课历史</h4>
-              <div className="space-y-1 max-h-32 overflow-y-auto">
-                {stuLessons.sort((a,b) => b.createdAt - a.createdAt).map(l => (
-                  <div key={l.id} className="flex items-center justify-between text-xs py-1.5 px-2 bg-slate-50 rounded">
-                    <span>{l.course} · {l.date}</span>
-                    <span className={`px-1.5 py-0.5 rounded ${lessonKindClass(l.type)}`}>
-                      {lessonKindLabel(l.type)}
-                    </span>
-                    <span className={`${l.status === 'approved' ? 'text-green-600' : l.status === 'pending' ? 'text-amber-600' : 'text-red-600'}`}>
-                      {l.status === 'approved' ? '已通过' : l.status === 'pending' ? '待审核' : '已拒绝'}
-                    </span>
+              <div className="space-y-1 max-h-80 overflow-y-auto">
+                {[...stuLessons].sort((a,b) => b.createdAt - a.createdAt).map(l => {
+                  const enrollment = enrollments.find(e => e.id === l.enrollmentId);
+                  const lessonTeacher = teachers.find(t => t.id === l.teacherId);
+                  const formulaFee = (() => {
+                    if (l.type === 'half' || l.type === 'close') {
+                      const quote = resolveTeacherCommission(lessonTeacher, 0);
+                      if (quote.fixed && enrollment) return calcUnlimitedHalfCommission(enrollment.price, quote.rate);
+                      return l.commissionAmount || 0;
+                    }
+                    if (l.type !== 'formal' || !enrollment || enrollment.formalLessons <= 0) return 0;
+                    const quote = lockedQuote(enrollment, enrollments, lessonTeacher);
+                    return calcLessonFee(enrollment.price, quote.rate, enrollment.formalLessons);
+                  })();
+                  return (
+                  <div key={l.id} className="text-xs py-1.5 px-2 bg-slate-50 rounded">
+                    <div className="flex items-center justify-between gap-2">
+                      <span>{l.date}</span>
+                      <span className={`px-1.5 py-0.5 rounded ${lessonKindClass(l.type)}`}>{lessonKindLabel(l.type)}</span>
+                      <span className={`${l.status === 'approved' ? 'text-green-600' : l.status === 'pending' ? 'text-amber-600' : 'text-red-600'}`}>
+                        {l.status === 'approved' ? '已通过' : l.status === 'pending' ? '待审核' : '已拒绝'}
+                      </span>
+                    </div>
+                    <LessonPackageNote lesson={l} enrollment={enrollment} enrollments={enrollments} lessons={lessons} teacher={lessonTeacher} formulaFee={formulaFee} />
                   </div>
-                ))}
+                );})}
                 {stuLessons.length === 0 && <p className="text-xs text-slate-400 text-center py-2">暂无消课记录</p>}
               </div>
             </div>
