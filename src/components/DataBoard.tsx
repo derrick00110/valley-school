@@ -1,11 +1,12 @@
 // ===================== 店长端 · 数据看板（只读） =====================
 // 不写 Firestore。数字来自店长端已经订阅的报名与消课，计算在 payroll.ts。
 import React, { useMemo, useState } from 'react';
-import type { Enrollment, LessonRecord, Teacher } from '../types';
+import type { Enrollment, LessonRecord, PayrollAdjustment, Teacher } from '../types';
 import { formatMoney } from '../utils/commission';
 import {
   STORE_FILTERS,
   buildPayrollReport,
+  formatSignedMoney,
   listPeriodOptions,
   periodShortLabel,
   type TeacherPeriodRow,
@@ -15,6 +16,7 @@ interface DataBoardProps {
   teachers: Teacher[];
   enrollments: Enrollment[];
   lessons: LessonRecord[];
+  adjustments?: PayrollAdjustment[];
   storeFilter: string;
   onStoreFilter: (storeId: string) => void;
 }
@@ -77,8 +79,8 @@ function StoreBadge({ storeId, name }: { storeId: string; name: string }) {
   );
 }
 
-export default function DataBoard({ teachers, enrollments, lessons, storeFilter, onStoreFilter }: DataBoardProps) {
-  const options = useMemo(() => listPeriodOptions(enrollments, lessons), [enrollments, lessons]);
+export default function DataBoard({ teachers, enrollments, lessons, adjustments = [], storeFilter, onStoreFilter }: DataBoardProps) {
+  const options = useMemo(() => listPeriodOptions(enrollments, lessons, adjustments), [enrollments, lessons, adjustments]);
   const [fromPeriod, setFromPeriod] = useState('');
   const [toPeriod, setToPeriod] = useState('');
   const [showAllDetails, setShowAllDetails] = useState(false);
@@ -91,15 +93,21 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
       teachers,
       enrollments,
       lessons,
+      adjustments,
       storeId: storeFilter,
       fromPeriod: from,
       toPeriod: to,
     }),
-    [teachers, enrollments, lessons, storeFilter, from, to],
+    [teachers, enrollments, lessons, adjustments, storeFilter, from, to],
   );
 
+  const showAdjustments = report.totalAdjustment !== 0 || report.details.some(row => row.adjustmentNotes.length > 0);
+  const lessonHint = report.totalAdjustment
+    ? `含扣款 ${formatSignedMoney(report.totalAdjustment)} · 过半 ${formatMoney(report.totalHalf)} · 结课 ${formatMoney(report.totalClose)}`
+    : `过半 ${formatMoney(report.totalHalf)} · 结课 ${formatMoney(report.totalClose)}`;
+
   const visibleDetails = report.details
-    .filter(row => showAllDetails || row.revenue !== 0 || row.lessonCommission !== 0 || row.halfCommission !== 0 || row.closeCommission !== 0 || row.baseSalary !== 0 || row.socialInsurance !== 0)
+    .filter(row => showAllDetails || row.revenue !== 0 || row.lessonCommission !== 0 || row.adjustment !== 0 || row.halfCommission !== 0 || row.closeCommission !== 0 || row.baseSalary !== 0 || row.socialInsurance !== 0)
     .sort((a, b) => a.period.localeCompare(b.period) || a.teacherName.localeCompare(b.teacherName, 'zh-CN'));
 
   return (
@@ -150,10 +158,20 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <SummaryCard label="区间营业额" value={formatMoney(report.totalRevenue)} hint="报名学费合计" tone="slate" />
-        <SummaryCard label="老师工资合计" value={formatMoney(report.totalPayable)} hint="底薪 + 提成 − 社保" tone="rose" />
-        <SummaryCard label="课时提成" value={formatMoney(report.totalLesson)} hint={`过半 ${formatMoney(report.totalHalf)} · 结课 ${formatMoney(report.totalClose)}`} tone="indigo" />
+        <SummaryCard label="老师工资合计" value={formatMoney(report.totalPayable)} hint={report.totalAdjustment ? '底薪 + 提成 − 社保，提成已含扣款' : '底薪 + 提成 − 社保'} tone="rose" />
+        <SummaryCard label="课时提成" value={formatMoney(report.totalLesson)} hint={lessonHint} tone="indigo" />
         <SummaryCard label="底薪 / 社保" value={formatMoney(report.totalBase)} hint={`社保自付 ${formatMoney(report.totalInsurance)}`} tone="slate" />
       </div>
+
+      {showAdjustments && (
+        <div className="rounded-xl border border-rose-100 bg-rose-50 p-3 text-xs text-rose-800 space-y-1.5">
+          <p className="font-medium">课时提成扣款</p>
+          <p>这些金额已经从课时提成里扣掉。老师工资按扣过的课时提成计算，不会再减一次。</p>
+          {report.details.flatMap(row => row.adjustmentNotes.map(note => (
+            <p key={note.id}>{row.teacherName} · {row.periodLabel} · {formatSignedMoney(note.amount)} · 备注：{note.note || '（无备注）'}</p>
+          )))}
+        </div>
+      )}
 
       <div className="bg-white rounded-xl border border-slate-200 p-4">
         <div className="flex items-center justify-between mb-3">
@@ -184,6 +202,7 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
                 <Th>周期</Th>
                 <Th align="right">营业额</Th>
                 <Th align="right">课时提成</Th>
+                {showAdjustments && <Th align="right">扣款</Th>}
                 <Th align="right">过半提成</Th>
                 <Th align="right">结课提成</Th>
                 <Th align="right">底薪</Th>
@@ -197,6 +216,7 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
                   <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{row.periodLabel}</td>
                   <td className="px-3 py-2 text-right tabular-nums">{formatMoney(row.revenue)}</td>
                   <td className="px-3 py-2 text-right tabular-nums text-indigo-700">{formatMoney(row.lessonCommission)}</td>
+                  {showAdjustments && <td className="px-3 py-2 text-right tabular-nums text-rose-600">{row.adjustment ? formatSignedMoney(row.adjustment) : '—'}</td>}
                   <td className="px-3 py-2 text-right tabular-nums text-amber-700">{formatMoney(row.halfCommission)}</td>
                   <td className="px-3 py-2 text-right tabular-nums text-rose-700">{formatMoney(row.closeCommission)}</td>
                   <td className="px-3 py-2 text-right tabular-nums">{formatMoney(row.baseSalary)}</td>
@@ -210,6 +230,7 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
                 <td className="px-3 py-2">合计</td>
                 <td className="px-3 py-2 text-right tabular-nums">{formatMoney(report.totalRevenue)}</td>
                 <td className="px-3 py-2 text-right tabular-nums text-indigo-700">{formatMoney(report.totalLesson)}</td>
+                {showAdjustments && <td className="px-3 py-2 text-right tabular-nums text-rose-600">{formatSignedMoney(report.totalAdjustment)}</td>}
                 <td className="px-3 py-2 text-right tabular-nums text-amber-700">{formatMoney(report.totalHalf)}</td>
                 <td className="px-3 py-2 text-right tabular-nums text-rose-700">{formatMoney(report.totalClose)}</td>
                 <td className="px-3 py-2 text-right tabular-nums">{formatMoney(report.totalBase)}</td>
@@ -234,6 +255,7 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
                 <Th>门店</Th>
                 <Th align="right">营业额</Th>
                 <Th align="right">课时提成</Th>
+                {showAdjustments && <Th align="right">扣款</Th>}
                 <Th align="right">过半提成</Th>
                 <Th align="right">结课提成</Th>
                 <Th align="right">底薪</Th>
@@ -243,18 +265,24 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
             </thead>
             <tbody>
               {report.teachers.length === 0 ? (
-                <tr><td colSpan={9} className="px-3 py-8 text-center text-slate-400">该门店还没有老师</td></tr>
+                <tr><td colSpan={showAdjustments ? 10 : 9} className="px-3 py-8 text-center text-slate-400">该门店还没有老师</td></tr>
               ) : report.teachers.map(row => (
                 <tr key={row.teacherId} className="border-t border-slate-100">
-                  <td className="px-3 py-2 font-medium text-slate-800 whitespace-nowrap">
-                    {row.teacherName}
-                    {row.partTimeRate != null && (
-                      <span className="ml-1 text-[10px] px-1 py-0.5 rounded bg-amber-50 text-amber-700">兼职{Math.round(row.partTimeRate * 100)}%</span>
-                    )}
+                  <td className="px-3 py-2 font-medium text-slate-800">
+                    <div className="whitespace-nowrap">
+                      {row.teacherName}
+                      {row.partTimeRate != null && (
+                        <span className="ml-1 text-[10px] px-1 py-0.5 rounded bg-amber-50 text-amber-700">兼职{Math.round(row.partTimeRate * 100)}%</span>
+                      )}
+                    </div>
+                    {row.adjustmentNotes.map(note => (
+                      <div key={note.id} className="mt-0.5 max-w-xs whitespace-normal text-[10px] font-normal text-rose-600">备注：{note.note || '（无备注）'}</div>
+                    ))}
                   </td>
                   <td className="px-3 py-2"><StoreBadge storeId={row.storeId} name={row.storeName} /></td>
                   <td className="px-3 py-2 text-right tabular-nums">{formatMoney(row.revenue)}</td>
                   <td className="px-3 py-2 text-right tabular-nums text-indigo-700">{formatMoney(row.lessonCommission)}</td>
+                  {showAdjustments && <td className="px-3 py-2 text-right tabular-nums text-rose-600">{row.adjustment ? formatSignedMoney(row.adjustment) : '—'}</td>}
                   <td className="px-3 py-2 text-right tabular-nums text-amber-700">{formatMoney(row.halfCommission)}</td>
                   <td className="px-3 py-2 text-right tabular-nums text-rose-700">{formatMoney(row.closeCommission)}</td>
                   <td className="px-3 py-2 text-right tabular-nums">{formatMoney(row.baseSalary)}</td>
@@ -291,6 +319,7 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
                 <Th align="right">营业额</Th>
                 <Th>档位</Th>
                 <Th align="right">课时提成</Th>
+                {showAdjustments && <Th align="right">扣款</Th>}
                 <Th align="right">过半提成</Th>
                 <Th align="right">结课提成</Th>
                 <Th align="right">底薪</Th>
@@ -300,9 +329,9 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
             </thead>
             <tbody>
               {visibleDetails.length === 0 ? (
-                <tr><td colSpan={11} className="px-3 py-8 text-center text-slate-400">该区间没有营业额或工资</td></tr>
+                <tr><td colSpan={showAdjustments ? 12 : 11} className="px-3 py-8 text-center text-slate-400">该区间没有营业额或工资</td></tr>
               ) : visibleDetails.map(row => (
-                <DetailRow key={`${row.teacherId}-${row.period}`} row={row} />
+                <DetailRow key={`${row.teacherId}-${row.period}`} row={row} showAdjustment={showAdjustments} />
               ))}
             </tbody>
           </table>
@@ -311,7 +340,7 @@ export default function DataBoard({ teachers, enrollments, lessons, storeFilter,
 
       <div className="bg-amber-50 border border-amber-100 rounded-xl p-4 text-xs text-amber-800 space-y-1.5">
         <p className="font-medium">工资口径（与老师端预估工资一致）</p>
-        <p>应发 = 底薪 + 已审核正式课课时提成 + 已审核过半提成 + 已审核结课提成 − 社保。全职车陂店每个周期底薪 ¥2,000.00、社保自付 ¥570.84；东莞总店无底薪、无社保。兼职老师无论门店，底薪和社保都是 0。</p>
+        <p>应发 = 底薪 + 课时提成 + 已审核过半提成 + 已审核结课提成 − 社保。课时提成 = 已审核正式课合计 + 本周期扣款（负数）。扣款已含在课时提成里，合计不再减一次。全职车陂店每个周期底薪 ¥2,000.00、社保自付 ¥570.84；东莞总店无底薪、无社保。兼职老师无论门店，底薪和社保都是 0。</p>
         <p>课时提成按老师个人营业额分档，不跟同店其他老师合并。不满 4 万为 20%，4 万至不满 5 万为 30%，5 万及以上为 40%。兼职锁定个人固定比例（如 40%）。报名仍计入所在门店的营业额合计。15 日当天起算新周期。正式课计入上课日期所在周期；过半和结课计入该条记录日期所在周期，同一报名每一段只计一次。</p>
         <p>待审核、已拒绝和赠送课不计入。看板只读取数据，不会审核、改价或结算。</p>
         {report.skippedFormalLessons > 0 && (
@@ -348,15 +377,21 @@ function Th({ children, align = 'left' }: { children: React.ReactNode; align?: '
   );
 }
 
-function DetailRow({ row }: { row: TeacherPeriodRow }) {
+function DetailRow({ row, showAdjustment }: { row: TeacherPeriodRow; showAdjustment: boolean }) {
   return (
     <tr className="border-t border-slate-100">
       <td className="px-3 py-2 text-slate-600 whitespace-nowrap">{row.periodLabel}</td>
-      <td className="px-3 py-2 font-medium text-slate-800 whitespace-nowrap">{row.teacherName}</td>
+      <td className="px-3 py-2 font-medium text-slate-800">
+        <div className="whitespace-nowrap">{row.teacherName}</div>
+        {row.adjustmentNotes.map(note => (
+          <div key={note.id} className="mt-0.5 max-w-xs whitespace-normal text-[10px] font-normal text-rose-600">备注：{note.note || '（无备注）'}</div>
+        ))}
+      </td>
       <td className="px-3 py-2"><StoreBadge storeId={row.storeId} name={row.storeName} /></td>
       <td className="px-3 py-2 text-right tabular-nums">{formatMoney(row.revenue)}</td>
       <td className="px-3 py-2 text-slate-600">{row.tierLabel}</td>
       <td className="px-3 py-2 text-right tabular-nums text-indigo-700">{formatMoney(row.lessonCommission)}</td>
+      {showAdjustment && <td className="px-3 py-2 text-right tabular-nums text-rose-600">{row.adjustment ? formatSignedMoney(row.adjustment) : '—'}</td>}
       <td className="px-3 py-2 text-right tabular-nums text-amber-700">{formatMoney(row.halfCommission)}</td>
       <td className="px-3 py-2 text-right tabular-nums text-rose-700">{formatMoney(row.closeCommission)}</td>
       <td className="px-3 py-2 text-right tabular-nums">{formatMoney(row.baseSalary)}</td>

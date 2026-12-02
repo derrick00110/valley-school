@@ -82,6 +82,25 @@ export interface LessonRecord {
   createdAt: number;
 }
 
+/**
+ * 某一考核周期的课时提成调整，存在 Firestore 集合 payroll_adjustments。
+ * amount 为带符号金额：负数从该周期课时提成扣除，正数则加回。
+ * 不回写消课或报名。删掉文档后，工资按剩下的记录重算。
+ */
+export interface PayrollAdjustment {
+  id: string;
+  teacherId: string;
+  /** 方便人工核对。计算以 teacherId 为准。 */
+  teacherName?: string;
+  storeId: StoreId;
+  /** "2026-11" 表示 2026-11-15（含）至 2026-12-15（不含）。 */
+  period: string;
+  /** 带符号。-79 表示扣 79 元。 */
+  amount: number;
+  note: string;
+  createdAt?: number;
+}
+
 export interface CommissionPeriod {
   id: string;
   storeId: StoreId;
