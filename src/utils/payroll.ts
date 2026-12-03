@@ -21,11 +21,88 @@
 // 结课提成用同一套金额规则，单独汇总，不并进过半。同一报名的过半、结课各自只计最早的一条已通过记录。
 // 计入哪一个周期仍看记录上的 date。已有过半记录的 date 不会被改写。
 // 赠送课、待审核、已拒绝不计。
+//
+// 课时提成再加 payroll_adjustments 里同一老师、同一门店、同一周期的带符号金额。
+// 负数是扣款。只加这一次；过半、结课、底薪、社保不动。
+// 总提成和应发用加过扣款的课时提成，不再另减。
+// 扣款不从消课反推。已拒绝的课本来就不进课时提成，已经发过的钱用扣款文档单独扣回。
 
-import type { Enrollment, LessonRecord, StoreId, Teacher } from '../types';
+import type { Enrollment, LessonRecord, PayrollAdjustment, StoreId, Teacher } from '../types';
 import { STORES, getPeriodForDate, getStore } from '../config';
-import { calcLessonFee, calcUnlimitedHalfCommission, fixedCommissionRateOf, getCurrentPeriodInfo, resolveTeacherCommission } from './commission';
+import { calcLessonFee, calcUnlimitedHalfCommission, fixedCommissionRateOf, formatMoney, getCurrentPeriodInfo, resolveTeacherCommission } from './commission';
 import { countedStageLessonIds } from './unlimitedStage';
+
+export const PAYROLL_ADJUSTMENTS_COLLECTION = 'payroll_adjustments';
+
+const PERIOD_RE = /^\d{4}-\d{2}$/;
+
+function readAmount(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return roundMoney(value);
+  if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return roundMoney(Number(value));
+  return null;
+}
+
+/** 读一条扣款。字段不齐则忽略，工资保持原样。文档 id 以 Firestore 为准。 */
+export function readPayrollAdjustment(id: string, raw: Record<string, unknown> | null | undefined): PayrollAdjustment | null {
+  if (!id || !raw) return null;
+  const teacherId = typeof raw.teacherId === 'string' ? raw.teacherId.trim() : '';
+  const storeId = raw.storeId === 'dongguan' || raw.storeId === 'chebei' ? raw.storeId : null;
+  const period = typeof raw.period === 'string' && PERIOD_RE.test(raw.period) ? raw.period : '';
+  const amount = readAmount(raw.amount);
+  if (!teacherId || !storeId || !period || amount == null) return null;
+  return {
+    id,
+    teacherId,
+    teacherName: typeof raw.teacherName === 'string' ? raw.teacherName : undefined,
+    storeId,
+    period,
+    amount,
+    note: typeof raw.note === 'string' ? raw.note.trim() : '',
+    createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : undefined,
+  };
+}
+
+/**
+ * 同一老师、同一门店、可选同一周期。同一 id 只计一次，避免监听重复把扣款算两遍。
+ * 不传 period 时包含该老师该门店的全部周期。
+ */
+export function selectPayrollAdjustments(
+  adjustments: readonly PayrollAdjustment[],
+  args: { teacherId: string; storeId: string; period?: string },
+): PayrollAdjustment[] {
+  const seen = new Set<string>();
+  const out: PayrollAdjustment[] = [];
+  for (const item of adjustments) {
+    if (!item?.id || seen.has(item.id)) continue;
+    if (item.teacherId !== args.teacherId || item.storeId !== args.storeId) continue;
+    if (args.period && item.period !== args.period) continue;
+    if (!Number.isFinite(item.amount)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out;
+}
+
+export function adjustmentAmount(items: readonly PayrollAdjustment[]): number {
+  return roundMoney(items.reduce((sum, item) => sum + (Number(item.amount) || 0), 0));
+}
+
+/**
+ * 课时提成加上扣款。没有扣款时原样返回，避免把没扣款的老师重新四舍五入。
+ * 调用方不要再减一次。
+ */
+export function lessonCommissionWithAdjustment(gross: number, items: readonly PayrollAdjustment[]): number {
+  const delta = adjustmentAmount(items);
+  if (delta === 0) return gross;
+  return gross + delta;
+}
+
+export function formatSignedMoney(amount: number): string {
+  const rounded = roundMoney(amount);
+  if (rounded < 0) return `-${formatMoney(Math.abs(rounded))}`;
+  if (rounded > 0) return `+${formatMoney(rounded)}`;
+  return formatMoney(0);
+}
 
 export type StoreFilter = 'all' | StoreId;
 
@@ -97,8 +174,12 @@ function periodOfEnrollment(enrollment: Enrollment): string | null {
   return getPeriodForDate(enrollment.enrollmentDate);
 }
 
-/** 下拉里的连续周期：最早一条报名/消课到当前考核周期（或数据里更晚的月份）。 */
-export function listPeriodOptions(enrollments: Enrollment[], lessons: LessonRecord[]): string[] {
+/** 下拉里的连续周期：最早一条报名/消课/扣款到当前考核周期（或数据里更晚的月份）。 */
+export function listPeriodOptions(
+  enrollments: Enrollment[],
+  lessons: LessonRecord[],
+  adjustments: readonly PayrollAdjustment[] = [],
+): string[] {
   const keys = new Set<string>();
   keys.add(getCurrentPeriodInfo().period);
   for (const enrollment of enrollments) {
@@ -108,7 +189,10 @@ export function listPeriodOptions(enrollments: Enrollment[], lessons: LessonReco
   for (const lesson of lessons) {
     if (!lesson.date) continue;
     const period = getPeriodForDate(lesson.date);
-    if (/^\d{4}-\d{2}$/.test(period)) keys.add(period);
+    if (PERIOD_RE.test(period)) keys.add(period);
+  }
+  for (const item of adjustments) {
+    if (item?.period && PERIOD_RE.test(item.period)) keys.add(item.period);
   }
   const sorted = [...keys].filter(period => /^\d{4}-\d{2}$/.test(period)).sort();
   if (sorted.length === 0) return [getCurrentPeriodInfo().period];
@@ -128,6 +212,10 @@ export interface TeacherPeriodRow {
   /** 兼职固定提成；全职为 null */
   partTimeRate: number | null;
   formalLessons: number;
+  /** 带符号。已计入 lessonCommission，汇总不要再减。 */
+  adjustment: number;
+  adjustmentNotes: { id: string; amount: number; note: string }[];
+  /** 已审核正式课合计 + adjustment */
   lessonCommission: number;
   halfCommission: number;
   closeCommission: number;
@@ -141,6 +229,7 @@ export interface PeriodSummary {
   periodLabel: string;
   revenue: number;
   lessonCommission: number;
+  adjustment: number;
   halfCommission: number;
   closeCommission: number;
   baseSalary: number;
@@ -156,6 +245,8 @@ export interface TeacherTotal {
   partTimeRate: number | null;
   revenue: number;
   lessonCommission: number;
+  adjustment: number;
+  adjustmentNotes: { id: string; amount: number; note: string }[];
   halfCommission: number;
   closeCommission: number;
   baseSalary: number;
@@ -170,6 +261,8 @@ export interface PayrollReport {
   totalRevenue: number;
   totalPayable: number;
   totalLesson: number;
+  /** 全部已计入课时提成的扣款合计。总应发不再减这份金额。 */
+  totalAdjustment: number;
   totalHalf: number;
   totalClose: number;
   totalBase: number;
@@ -224,10 +317,12 @@ export function buildPayrollReport(input: {
   teachers: Teacher[];
   enrollments: Enrollment[];
   lessons: LessonRecord[];
+  adjustments?: readonly PayrollAdjustment[];
   storeId: string;
   fromPeriod: string;
   toPeriod: string;
 }): PayrollReport {
+  const adjustments = input.adjustments ?? [];
   const periods = enumeratePeriods(input.fromPeriod, input.toPeriod);
   const periodSet = new Set(periods);
   const storeId = input.storeId;
@@ -299,6 +394,13 @@ export function buildPayrollReport(input: {
         if (pay.skipped) skippedFormalLessons += 1;
       }
       lessonCommission = roundMoney(lessonCommission);
+      const matchedAdjustments = selectPayrollAdjustments(adjustments, {
+        teacherId: teacher.id,
+        storeId: teacher.storeId,
+        period,
+      });
+      const adjustment = adjustmentAmount(matchedAdjustments);
+      if (adjustment !== 0) lessonCommission = roundMoney(lessonCommission + adjustment);
       halfCommission = roundMoney(halfCommission);
       closeCommission = roundMoney(closeCommission);
       const { baseSalary, socialInsurance } = teacherBasePay(teacher, store);
@@ -315,6 +417,8 @@ export function buildPayrollReport(input: {
         tierRate: quote.fixed ? quote.rate : (revenue > 0 ? quote.rate : 0),
         partTimeRate,
         formalLessons,
+        adjustment,
+        adjustmentNotes: matchedAdjustments.map(item => ({ id: item.id, amount: item.amount, note: item.note })),
         lessonCommission,
         halfCommission,
         closeCommission,
@@ -333,6 +437,7 @@ export function buildPayrollReport(input: {
       periodLabel: periodLabel(period),
       revenue,
       lessonCommission: roundMoney(rows.reduce((sum, row) => sum + row.lessonCommission, 0)),
+      adjustment: roundMoney(rows.reduce((sum, row) => sum + row.adjustment, 0)),
       halfCommission: roundMoney(rows.reduce((sum, row) => sum + row.halfCommission, 0)),
       closeCommission: roundMoney(rows.reduce((sum, row) => sum + row.closeCommission, 0)),
       baseSalary: roundMoney(rows.reduce((sum, row) => sum + row.baseSalary, 0)),
@@ -352,6 +457,8 @@ export function buildPayrollReport(input: {
       partTimeRate: fixedCommissionRateOf(teacher),
       revenue: roundMoney(rows.reduce((sum, row) => sum + row.revenue, 0)),
       lessonCommission: roundMoney(rows.reduce((sum, row) => sum + row.lessonCommission, 0)),
+      adjustment: roundMoney(rows.reduce((sum, row) => sum + row.adjustment, 0)),
+      adjustmentNotes: rows.flatMap(row => row.adjustmentNotes),
       halfCommission: roundMoney(rows.reduce((sum, row) => sum + row.halfCommission, 0)),
       closeCommission: roundMoney(rows.reduce((sum, row) => sum + row.closeCommission, 0)),
       baseSalary: roundMoney(rows.reduce((sum, row) => sum + row.baseSalary, 0)),
@@ -369,6 +476,7 @@ export function buildPayrollReport(input: {
     totalRevenue: total(row => row.revenue),
     totalPayable: total(row => row.payable),
     totalLesson: total(row => row.lessonCommission),
+    totalAdjustment: total(row => row.adjustment),
     totalHalf: total(row => row.halfCommission),
     totalClose: total(row => row.closeCommission),
     totalBase: total(row => row.baseSalary),

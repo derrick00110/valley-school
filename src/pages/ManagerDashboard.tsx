@@ -5,13 +5,23 @@ import { db, APP_ID } from '../firebase';
 import { collection, onSnapshot, addDoc, updateDoc, doc, deleteDoc, setDoc } from 'firebase/firestore';
 import { STORES, getStore } from '../config';
 import { calcLessonFee, calcUnlimitedHalfCommission, calcUpgradeForLessons, commissionRateText, getCurrentPeriodInfo, formatMoney, resolveTeacherCommission } from '../utils/commission';
-import { teacherBasePay } from '../utils/payroll';
+import {
+  PAYROLL_ADJUSTMENTS_COLLECTION,
+  lessonCommissionWithAdjustment,
+  listPeriodOptions,
+  periodLabel,
+  readPayrollAdjustment,
+  roundMoney,
+  selectPayrollAdjustments,
+  teacherBasePay,
+} from '../utils/payroll';
 import { formalPackageSummary, lockedQuote, lockedRateText, nextFormalFee, packageUsage, studentMatchesCategory } from '../utils/enrollmentBalance';
 import type { StudentCategory } from '../utils/enrollmentBalance';
 import { countedStageLessonIds, lessonKindClass, lessonKindLabel, unlimitedPhase } from '../utils/unlimitedStage';
 import { shortId, formatDate, formatDateDisplay } from '../utils/helpers';
-import type { Teacher, Student, Enrollment, LessonRecord, ScheduleAppointment, LeaveRecord } from '../types';
+import type { Teacher, Student, Enrollment, LessonRecord, ScheduleAppointment, LeaveRecord, PayrollAdjustment } from '../types';
 import DataBoard from '../components/DataBoard';
+import PayrollDeductionList from '../components/PayrollDeductionList';
 import { ArchiveGap, LessonPackageNote, sortedEnrollments, studentComputedRemaining, StudentCategoryFilter } from '../components/PackageDisplay';
 import ManagerLeavePanel from '../components/ManagerLeavePanel';
 import { storeMatchesFilter } from '../utils/leave';
@@ -34,6 +44,7 @@ export default function ManagerDashboard() {
   const [lessons, setLessons] = useState<LessonRecord[]>([]);
   const [schedules, setSchedules] = useState<ScheduleAppointment[]>([]);
   const [leaves, setLeaves] = useState<LeaveRecord[]>([]);
+  const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>([]);
 
   // Modals
   const [showAddTeacher, setShowAddTeacher] = useState(false);
@@ -66,6 +77,8 @@ export default function ManagerDashboard() {
   // Period
   const period = getCurrentPeriodInfo();
   const [periodFilter, setPeriodFilter] = useState<'current' | 'all'>('current');
+  const [deductionForm, setDeductionForm] = useState({ teacherId: '', period: '', amount: '', note: '' });
+  const [savingDeduction, setSavingDeduction] = useState(false);
 
   // 监听所有数据（整批替换防竞态）
   useEffect(() => {
@@ -80,6 +93,17 @@ export default function ManagerDashboard() {
     }, e => console.warn('teachers listener failed', e));
 
     const unsubs: (() => void)[] = [unsubTeachers];
+
+    unsubs.push(onSnapshot(collection(db, PAYROLL_ADJUSTMENTS_COLLECTION), snap => {
+      try {
+        const list: PayrollAdjustment[] = [];
+        snap.forEach(d => {
+          const item = readPayrollAdjustment(d.id, d.data() as Record<string, unknown>);
+          if (item) list.push(item);
+        });
+        setAdjustments(list);
+      } catch (e) { console.warn('payroll adjustments listener error', e); }
+    }, e => console.warn('payroll adjustments listener failed', e)));
 
     // 合并两个店的数据到统一数组（key 用 storeId_docId 避免跨店同 id 覆盖）
     const allStudents = new Map<string, Student>();
@@ -424,6 +448,65 @@ export default function ManagerDashboard() {
     } catch (e: any) { setToastMsg('操作失败: ' + e.message); }
   };
 
+  const handleAddDeduction = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (savingDeduction) return;
+    const teacher = teachers.find(t => t.id === deductionForm.teacherId);
+    const amount = roundMoney(Number(deductionForm.amount));
+    const note = deductionForm.note.trim();
+    const chosenPeriod = deductionForm.period || period.period;
+    if (!teacher || (storeFilter !== 'all' && teacher.storeId !== storeFilter)) {
+      setToastMsg('请选择老师');
+      return;
+    }
+    if (!/^\d{4}-\d{2}$/.test(chosenPeriod)) {
+      setToastMsg('请选择考核周期');
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setToastMsg('扣款金额需要大于 0');
+      return;
+    }
+    if (!note) {
+      setToastMsg('请填写备注');
+      return;
+    }
+    const id = shortId();
+    const record: PayrollAdjustment = {
+      id,
+      teacherId: teacher.id,
+      teacherName: teacher.name,
+      storeId: teacher.storeId,
+      period: chosenPeriod,
+      amount: roundMoney(-amount),
+      note,
+      createdAt: Date.now(),
+    };
+    setSavingDeduction(true);
+    try {
+      await setDoc(doc(collection(db, PAYROLL_ADJUSTMENTS_COLLECTION), id), record);
+      setDeductionForm(form => ({ ...form, amount: '', note: '' }));
+      const visibleNow = periodFilter === 'all' || chosenPeriod === period.period;
+      setToastMsg(visibleNow
+        ? `已记录${teacher.name} ${chosenPeriod} 扣款 ${formatMoney(amount)}`
+        : `已记录${teacher.name} ${chosenPeriod} 扣款 ${formatMoney(amount)}。当前只显示本周期，可在数据看板查看`);
+    } catch (err: any) {
+      setToastMsg(`扣款保存失败：${err?.message || '请检查权限'}`);
+    } finally {
+      setSavingDeduction(false);
+    }
+  };
+
+  const handleDeleteDeduction = async (item: PayrollAdjustment) => {
+    if (!window.confirm('删除这条扣款？课时提成、总提成和应发会加回这笔金额。')) return;
+    try {
+      await deleteDoc(doc(collection(db, PAYROLL_ADJUSTMENTS_COLLECTION), item.id));
+      setToastMsg('已删除扣款，工资已加回');
+    } catch (err: any) {
+      setToastMsg(`删除失败：${err?.message || '请检查权限'}`);
+    }
+  };
+
   // ---- 统计数据 ----
   const storeCounts = STORES.map(s => {
     const storeStudents = students.filter(st => st.storeId === s.id);
@@ -449,7 +532,7 @@ export default function ManagerDashboard() {
     const periodEnroll = tEnrollments.filter(e => e.enrollmentDate >= period.start && e.enrollmentDate <= period.end);
     const periodRev = periodEnroll.reduce((s, e) => s + e.price, 0);
     const tier = resolveTeacherCommission(t, periodRev);
-    const lessonCommissions = tLessons.filter(l => l.type === 'formal').reduce((s, l) => {
+    const grossLessonCommissions = tLessons.filter(l => l.type === 'formal').reduce((s, l) => {
       // 实时重新计算：基于 enrollment 所属周期的营收确定档位；兼职用固定比例
       const enroll = tEnrollments.find(e => e.id === l.enrollmentId);
       if (!enroll || enroll.formalLessons <= 0) return s;
@@ -459,6 +542,13 @@ export default function ManagerDashboard() {
       const eTier = resolveTeacherCommission(t, ePeriodTotal);
       return s + calcLessonFee(enroll.price, eTier.rate, enroll.formalLessons);
     }, 0);
+    const deductions = selectPayrollAdjustments(adjustments, {
+      teacherId: t.id,
+      storeId: t.storeId,
+      ...(periodFilter === 'current' ? { period: period.period } : {}),
+    });
+    // 扣款只加进课时提成这一次。总提成和应发用这个结果，不再另减。
+    const lessonCommissions = lessonCommissionWithAdjustment(grossLessonCommissions, deductions);
     const stagePay = (type: 'half' | 'close') => tLessons.filter(l => l.type === type && (type === 'half' ? countedHalfIds : countedCloseIds).has(l.id)).reduce((s, l) => {
       if (tier.fixed) {
         const enroll = tEnrollments.find(e => e.id === l.enrollmentId);
@@ -471,7 +561,7 @@ export default function ManagerDashboard() {
     const totalCommission = lessonCommissions + halfCommissions + closeCommissions;
     const { baseSalary, socialInsurance } = teacherBasePay(t, store);
     const totalPayable = baseSalary + totalCommission - socialInsurance;
-    return { ...t, lessonCommissions, halfCommissions, closeCommissions, totalCommission, baseSalary, socialInsurance, totalPayable, periodRevenue: periodRev, tier: commissionRateText(tier), tierFixed: tier.fixed, storeName: store.name };
+    return { ...t, lessonCommissions, halfCommissions, closeCommissions, totalCommission, baseSalary, socialInsurance, totalPayable, periodRevenue: periodRev, tier: commissionRateText(tier), tierFixed: tier.fixed, storeName: store.name, deductions };
   });
   const visibleSalary = salaryData.filter(t => storeFilter === 'all' || t.storeId === storeFilter);
 
@@ -921,6 +1011,7 @@ export default function ManagerDashboard() {
             teachers={teachers}
             enrollments={enrollments}
             lessons={lessons}
+            adjustments={adjustments}
             storeFilter={storeFilter}
             onStoreFilter={setStoreFilter}
           />
@@ -944,6 +1035,70 @@ export default function ManagerDashboard() {
                 <Download size={14} /> 导出报表
               </button>
             </div>
+
+            <form onSubmit={handleAddDeduction} className="bg-white rounded-xl border border-slate-200 p-4 mb-4 space-y-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-800">添加扣款</h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">从所选周期的课时提成中扣除，总提成和应发一起减少。删除记录后金额加回，不改消课。</p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                <label className="text-xs text-slate-500">
+                  <span className="block mb-1">老师</span>
+                  <select
+                    className="w-full px-2 py-1.5 bg-slate-50 border rounded-lg text-sm"
+                    value={deductionForm.teacherId}
+                    onChange={event => setDeductionForm(form => ({ ...form, teacherId: event.target.value }))}
+                  >
+                    <option value="">选择老师</option>
+                    {teachers
+                      .filter(t => storeFilter === 'all' || t.storeId === storeFilter)
+                      .map(t => <option key={t.id} value={t.id}>{t.name} · {getStore(t.storeId).shortName}</option>)}
+                  </select>
+                </label>
+                <label className="text-xs text-slate-500">
+                  <span className="block mb-1">周期</span>
+                  <select
+                    className="w-full px-2 py-1.5 bg-slate-50 border rounded-lg text-sm"
+                    value={deductionForm.period || period.period}
+                    onChange={event => setDeductionForm(form => ({ ...form, period: event.target.value }))}
+                  >
+                    {listPeriodOptions(enrollments, lessons, adjustments).map(item => (
+                      <option key={item} value={item}>{item}（{periodLabel(item)}）</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="text-xs text-slate-500">
+                  <span className="block mb-1">扣款金额</span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    inputMode="decimal"
+                    placeholder="79.00"
+                    className="w-full px-2 py-1.5 bg-slate-50 border rounded-lg text-sm"
+                    value={deductionForm.amount}
+                    onChange={event => setDeductionForm(form => ({ ...form, amount: event.target.value }))}
+                  />
+                </label>
+              </div>
+              <label className="block text-xs text-slate-500">
+                <span className="block mb-1">备注</span>
+                <input
+                  type="text"
+                  placeholder="说明这笔扣款的原因"
+                  className="w-full px-2 py-1.5 bg-slate-50 border rounded-lg text-sm"
+                  value={deductionForm.note}
+                  onChange={event => setDeductionForm(form => ({ ...form, note: event.target.value }))}
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={savingDeduction}
+                className="px-3 py-1.5 bg-rose-600 text-white rounded-lg text-xs font-medium disabled:opacity-50"
+              >
+                {savingDeduction ? '保存中…' : '保存扣款'}
+              </button>
+            </form>
 
             {/* 汇总卡片 */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
@@ -1004,6 +1159,11 @@ export default function ManagerDashboard() {
                       <div className="font-medium text-rose-600">-{formatMoney(t.socialInsurance)}</div>
                     </div>
                   </div>
+                  <PayrollDeductionList
+                    items={t.deductions}
+                    showPeriod={periodFilter === 'all'}
+                    onDelete={handleDeleteDeduction}
+                  />
                 </div>
               ))}
             </div>

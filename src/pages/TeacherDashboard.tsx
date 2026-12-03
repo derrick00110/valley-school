@@ -2,15 +2,22 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { db, APP_ID } from '../firebase';
-import { collection, onSnapshot, updateDoc, doc, setDoc, deleteDoc } from 'firebase/firestore';
+import { collection, onSnapshot, updateDoc, doc, setDoc, deleteDoc, query, where } from 'firebase/firestore';
 import { STORES } from '../config';
 import { calcLessonFee, calcUnlimitedHalfCommission, calcUpgradeForLessons, commissionRateText, formatMoney, getCurrentPeriodInfo, resolveTeacherCommission } from '../utils/commission';
-import { teacherBasePay } from '../utils/payroll';
+import {
+  PAYROLL_ADJUSTMENTS_COLLECTION,
+  lessonCommissionWithAdjustment,
+  readPayrollAdjustment,
+  selectPayrollAdjustments,
+  teacherBasePay,
+} from '../utils/payroll';
 import { chooseFifoEnrollment, enrollmentDateLabel, instrumentOf, packageUsage, studentMatchesCategory } from '../utils/enrollmentBalance';
 import { canonicalStageLesson, countedStageLessonIds, lessonKindClass, lessonKindLabel, unlimitedPhase, unlimitedStageAmount } from '../utils/unlimitedStage';
 import { shortId, formatDate, formatDateDisplay } from '../utils/helpers';
-import type { Student, Enrollment, LessonRecord, ScheduleAppointment, LessonType, LeaveRecord, StoreId } from '../types';
+import type { Student, Enrollment, LessonRecord, ScheduleAppointment, LessonType, LeaveRecord, StoreId, PayrollAdjustment } from '../types';
 import TeacherLeavePanel from '../components/TeacherLeavePanel';
+import PayrollDeductionList from '../components/PayrollDeductionList';
 import { ArchiveGap, FormalPackageRow, LessonPackageNote, sortedEnrollments, studentComputedRemaining, StudentCategoryFilter } from '../components/PackageDisplay';
 import type { StudentCategory } from '../utils/enrollmentBalance';
 import { isConfirmedLeaveDay, leaveCollection, leaveEnabledFor } from '../utils/leave';
@@ -38,6 +45,7 @@ export default function TeacherDashboard() {
   const [lessons, setLessons] = useState<LessonRecord[]>([]);
   const [schedules, setSchedules] = useState<ScheduleAppointment[]>([]);
   const [leaves, setLeaves] = useState<LeaveRecord[]>([]);
+  const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>([]);
   const showLeave = leaveEnabledFor({ id: teacherId, storeId });
 
   // Schedule state
@@ -191,6 +199,26 @@ export default function TeacherDashboard() {
     });
 
     return () => { unsubStudents(); unsubEnroll(); unsubLessons(); unsubSched(); };
+  }, [teacherId, storeId]);
+
+  useEffect(() => {
+    if (!teacherId) return;
+    const adjustmentsQuery = query(
+      collection(db, PAYROLL_ADJUSTMENTS_COLLECTION),
+      where('teacherId', '==', teacherId),
+    );
+    const unsub = onSnapshot(adjustmentsQuery, snap => {
+      const list: PayrollAdjustment[] = [];
+      snap.forEach(d => {
+        const item = readPayrollAdjustment(d.id, d.data() as Record<string, unknown>);
+        if (item && item.storeId === storeId) list.push(item);
+      });
+      setAdjustments(list);
+    }, err => {
+      console.warn('payroll adjustments listener failed', err);
+      setAdjustments([]);
+    });
+    return () => unsub();
   }, [teacherId, storeId]);
 
   useEffect(() => {
@@ -519,7 +547,9 @@ const daySchedules = schedules.filter(s => s.date === today);
     if (l.type !== 'close' || !countedCloseIds.has(l.id)) return s;
     return s + stageAmount(l);
   }, 0);
-  const estimatedCommission = totalLessonCommission;
+  // 本页「课时提成」沿用原口径（正式课 + 过半）。扣款只加在这个合计上一次，结课和应发不再另扣。
+  const periodAdjustments = selectPayrollAdjustments(adjustments, { teacherId, storeId, period: period.period });
+  const estimatedCommission = lessonCommissionWithAdjustment(totalLessonCommission, periodAdjustments);
   const { baseSalary, socialInsurance } = teacherBasePay(teacherProfile, store);
   const estimatedSalary = baseSalary + estimatedCommission + closeCommission - socialInsurance;
 
@@ -950,6 +980,7 @@ const daySchedules = schedules.filter(s => s.date === today);
                   <span className="text-slate-500">课时提成（已审核/{periodLessons.length}节）</span>
                   <span className="font-medium text-indigo-600">{formatMoney(estimatedCommission)}</span>
                 </div>
+                <PayrollDeductionList items={periodAdjustments} />
                 {closeCommission > 0 && (
                   <div className="flex items-center justify-between text-sm">
                     <span className="text-slate-500">结课提成</span>
