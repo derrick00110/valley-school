@@ -19,33 +19,38 @@ import type { Student, Enrollment, LessonRecord, ScheduleAppointment, LessonType
 import TeacherLeavePanel from '../components/TeacherLeavePanel';
 import PayrollDeductionList from '../components/PayrollDeductionList';
 import { ArchiveGap, FormalPackageRow, LessonPackageNote, sortedEnrollments, studentComputedRemaining, StudentCategoryFilter } from '../components/PackageDisplay';
+import LessonStatusBadge from '../components/LessonStatusBadge';
 import type { StudentCategory } from '../utils/enrollmentBalance';
+import { isRevokedLesson } from '../utils/lessonStatus';
+import { useDashboardPreview } from '../preview/dashboardPreview';
 import { isConfirmedLeaveDay, leaveCollection, leaveEnabledFor } from '../utils/leave';
 import {
-  Calendar, Users, BookOpen, DollarSign, LogOut, Clock, CheckCircle, XCircle,
+  Calendar, Users, BookOpen, DollarSign, LogOut, Clock, CheckCircle,
   Plus, Music, ChevronLeft, ChevronRight, AlertCircle, Loader2, Building2, Trash2, Umbrella
 } from 'lucide-react';
 
 type Tab = 'schedule' | 'students' | 'lessons' | 'salary' | 'leave';
 
 export default function TeacherDashboard() {
-  const { user, logout, teachers } = useAuth();
-  const teacherId = user?.teacherId || '';
-  const teacherName = user?.teacherName || '';
-  const storeId = user?.storeId || 'dongguan';
+  const preview = useDashboardPreview();
+  const { user, logout, teachers: authTeachers } = useAuth();
+  const teachers = preview?.teachers ?? authTeachers;
+  const teacherId = preview?.teacherId || user?.teacherId || '';
+  const teacherName = preview?.teacherName || user?.teacherName || '';
+  const storeId = preview?.storeId || user?.storeId || 'dongguan';
   const store = STORES.find(s => s.id === storeId)!;
   const teacherProfile = teachers.find(t => t.id === teacherId);
   const commissionFor = (revenue: number) => resolveTeacherCommission(teacherProfile, revenue);
 
-  const [tab, setTab] = useState<Tab>('schedule');
+  const [tab, setTab] = useState<Tab>(preview?.teacherTab ?? 'schedule');
 
-  // Data
-  const [students, setStudents] = useState<Student[]>([]);
-  const [enrollments, setEnrollments] = useState<Enrollment[]>([]);
-  const [lessons, setLessons] = useState<LessonRecord[]>([]);
-  const [schedules, setSchedules] = useState<ScheduleAppointment[]>([]);
-  const [leaves, setLeaves] = useState<LeaveRecord[]>([]);
-  const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>([]);
+  // Data。本地预览直接用内存里的撤回结果，不订阅 Firestore。
+  const [students, setStudents] = useState<Student[]>(() => preview?.students ?? []);
+  const [enrollments, setEnrollments] = useState<Enrollment[]>(() => preview?.enrollments ?? []);
+  const [lessons, setLessons] = useState<LessonRecord[]>(() => preview?.lessons ?? []);
+  const [schedules, setSchedules] = useState<ScheduleAppointment[]>(() => preview?.schedules ?? []);
+  const [leaves, setLeaves] = useState<LeaveRecord[]>(() => preview?.leaves ?? []);
+  const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>(() => preview?.adjustments ?? []);
   const showLeave = leaveEnabledFor({ id: teacherId, storeId });
 
   // Schedule state
@@ -70,8 +75,15 @@ export default function TeacherDashboard() {
   const [showAddStudent, setShowAddStudent] = useState(false);
   const [studentForm, setStudentForm] = useState({ name: '', phone: '', note: '' });
 
+  const blockPreviewWrite = () => {
+    if (!preview) return false;
+    setAlertMsg('本地预览，不会写入云端');
+    return true;
+  };
+
   const handleAddStudent = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (blockPreviewWrite()) return;
     const colRef = collection(db, `students_${storeId}`);
     const stu: Student = {
       id: shortId(), name: studentForm.name, phone: studentForm.phone,
@@ -90,6 +102,7 @@ export default function TeacherDashboard() {
 
   const handleAddEnrollment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (blockPreviewWrite()) return;
     if (!teacherProfile) {
       setAlertMsg('老师资料未加载，请稍后重试');
       return;
@@ -174,7 +187,7 @@ export default function TeacherDashboard() {
 
   // 监听数据
   useEffect(() => {
-    if (!teacherId) return;
+    if (preview || !teacherId) return;
     const col = (name: string) => collection(db, `${name}_${storeId}`);
 
     const unsubStudents = onSnapshot(col('students'), snap => {
@@ -199,10 +212,10 @@ export default function TeacherDashboard() {
     });
 
     return () => { unsubStudents(); unsubEnroll(); unsubLessons(); unsubSched(); };
-  }, [teacherId, storeId]);
+  }, [teacherId, storeId, preview]);
 
   useEffect(() => {
-    if (!teacherId) return;
+    if (preview || !teacherId) return;
     const adjustmentsQuery = query(
       collection(db, PAYROLL_ADJUSTMENTS_COLLECTION),
       where('teacherId', '==', teacherId),
@@ -219,10 +232,10 @@ export default function TeacherDashboard() {
       setAdjustments([]);
     });
     return () => unsub();
-  }, [teacherId, storeId]);
+  }, [teacherId, storeId, preview]);
 
   useEffect(() => {
-    if (!showLeave || !teacherId) return;
+    if (preview || !showLeave || !teacherId) return;
     const unsub = onSnapshot(collection(db, leaveCollection(storeId)), snap => {
       const list: LeaveRecord[] = [];
       snap.forEach(d => {
@@ -256,6 +269,7 @@ const daySchedules = schedules.filter(s => s.date === today);
 
   // ---- 消课处理 ----
   const handleDeductLesson = async () => {
+    if (blockPreviewWrite()) return;
     if (!showDeduct) return;
     if (!teacherProfile) {
       setAlertMsg('老师资料未加载，请稍后重试');
@@ -315,6 +329,7 @@ const daySchedules = schedules.filter(s => s.date === today);
   // ---- 添加排课 ----
   const handleAddSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (blockPreviewWrite()) return;
     const sched: ScheduleAppointment = {
       id: shortId(),
       studentId: scheduleForm.studentId,
@@ -340,6 +355,7 @@ const daySchedules = schedules.filter(s => s.date === today);
 
   // ---- 签到（上课打卡） ----
   const handleCheckIn = async (scheduleId: string) => {
+    if (blockPreviewWrite()) return;
     const s = schedules.find(s => s.id === scheduleId);
     if (!s) return;
     if (!teacherProfile) {
@@ -393,6 +409,7 @@ const daySchedules = schedules.filter(s => s.date === today);
 
   // ---- 修复历史课时费（将 Firestore 中旧数据更新为正确档位） ----
   const fixHistoricalFees = async () => {
+    if (blockPreviewWrite()) return;
     if (isFixing) return;
     if (!teacherProfile) {
       setAlertMsg('老师资料未加载，请稍后重试');
@@ -463,6 +480,7 @@ const daySchedules = schedules.filter(s => s.date === today);
   };
 
   const submitUnlimitedStage = async (enrollment: Enrollment, stage: 'half' | 'close') => {
+    if (blockPreviewWrite()) return;
     const phase = unlimitedPhase(enrollment, lessons);
     if (stage === 'half' && phase !== 'need-half') {
       setAlertMsg(phase === 'half-pending' ? '过半申请审核中，请等待店长处理' : '该课程已标记课时过半，不能重复申请');
@@ -697,6 +715,7 @@ const daySchedules = schedules.filter(s => s.date === today);
                           </button>
                         )}
                         <button onClick={async () => {
+                          if (blockPreviewWrite()) return;
                           if (!confirm('确定删除此排课？')) return;
                           try {
                             const colRef = collection(db, `schedules_${storeId}`);
@@ -894,7 +913,17 @@ const daySchedules = schedules.filter(s => s.date === today);
 
         {/* ========== 消课记录 Tab ========== */}
         {tab === 'lessons' && (
-          <div className="space-y-2">
+          <div className="space-y-2" data-testid="teacher-lesson-list">
+            {lessons.some(isRevokedLesson) && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 leading-5">
+                有 {lessons.filter(isRevokedLesson).length} 节课已被店长撤回，标成「已撤回」。这和审核没通过的「已拒绝」不是一回事。课时已退回，不计入剩余课时和预估工资。
+              </div>
+            )}
+            {preview && (
+              <div data-testid="preview-banner" className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 leading-5">
+                本地预览，不会写入云端。按已通过消课，{preview.studentName} 剩余正式课时 {studentComputedRemaining(enrollments, lessons, preview.studentId)} 节（撤回前是 {preview.beforeRemaining} 节）。
+              </div>
+            )}
             {lessons.length === 0 ? (
               <div className="text-center py-12 text-slate-400">
                 <BookOpen size={48} className="mx-auto mb-3 text-slate-200" />
@@ -916,10 +945,11 @@ const daySchedules = schedules.filter(s => s.date === today);
                     .reduce((s, e) => s + e.price, 0);
                   return calcLessonFee(en.price, commissionFor(eTotal).rate, en.formalLessons);
                 })();
+                const revoked = isRevokedLesson(l);
                 return (
-                <div key={l.id} className="bg-white rounded-xl p-3 border border-slate-200 flex items-start justify-between gap-2">
+                <div key={l.id} data-testid={revoked ? 'teacher-revoked-lesson' : undefined} className={`rounded-xl p-3 border flex items-start justify-between gap-2 ${revoked ? 'bg-rose-50/60 border-rose-200' : 'bg-white border-slate-200'}`}>
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-medium text-sm">{l.studentName}</span>
                       <span className="text-xs text-slate-400">{l.course}</span>
                       <span className={`text-[10px] px-1.5 py-0.5 rounded ${lessonKindClass(l.type)}`}>
@@ -927,20 +957,25 @@ const daySchedules = schedules.filter(s => s.date === today);
                       </span>
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">{formatDateDisplay(l.date)}</div>
+                    {revoked && (
+                      <div className="text-[11px] text-rose-700 mt-1 leading-5">
+                        店长已撤回这节{l.type === 'gifted' ? '赠送课' : '正式课'}，已退回 1 节。
+                        {l.studentName}剩余正式课时 {studentComputedRemaining(enrollments, lessons, l.studentId)} 节。老师端只可查看。
+                      </div>
+                    )}
                     <LessonPackageNote
                       lesson={l}
                       enrollment={en}
                       enrollments={enrollments}
                       lessons={lessons}
                       teacher={teacherProfile}
-                      formulaFee={correctAmount}
+                      formulaFee={revoked ? 0 : correctAmount}
                     />
                   </div>
-                  <div className="flex items-center gap-2">
-                    {correctAmount > 0 && <span className="text-xs text-indigo-600">+{formatMoney(correctAmount)}</span>}
-                    {l.status === 'pending' && <span className="text-[10px] bg-amber-50 text-amber-600 px-2 py-0.5 rounded">待审核</span>}
-                    {l.status === 'approved' && <span className="text-[10px] bg-green-50 text-green-600 px-2 py-0.5 rounded"><CheckCircle size={10} className="inline" /> 已通过</span>}
-                    {l.status === 'rejected' && <span className="text-[10px] bg-red-50 text-red-600 px-2 py-0.5 rounded"><XCircle size={10} className="inline" /> 已拒绝</span>}
+                  <div className="flex items-center gap-2 shrink-0">
+                    {!revoked && correctAmount > 0 && <span className="text-xs text-indigo-600">+{formatMoney(correctAmount)}</span>}
+                    {revoked && <span className="text-[10px] text-rose-600">不计入提成</span>}
+                    <LessonStatusBadge lesson={l} />
                   </div>
                 </div>
               )})

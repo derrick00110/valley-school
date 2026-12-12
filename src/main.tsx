@@ -21,9 +21,13 @@ function mount(node: React.ReactNode) {
   ReactDOM.createRoot(rootEl).render(<React.StrictMode>{node}</React.StrictMode>);
 }
 
-// 撤回课时预览不加载登录和 Firestore，避免连上生产库。
-const preview = new URLSearchParams(window.location.search).get('preview') === 'revocation';
-const loaded = preview ? import('./preview/RevocationPreviewApp') : import('./App');
+// 本地预览不加载登录，避免看板去订阅或写入生产 Firestore。
+const previewKind = new URLSearchParams(window.location.search).get('preview');
+const loaded = previewKind === 'revocation'
+  ? import('./preview/RevocationPreviewApp')
+  : previewKind === 'revoked'
+    ? import('./preview/RevokedLessonPreviewApp')
+    : import('./App');
 
 loaded.then(mod => {
   try {

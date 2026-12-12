@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import type { Enrollment, LessonRecord, PayrollAdjustment, Student, Teacher } from '../src/types.ts';
 import { formatMoney } from '../src/utils/commission.ts';
 import { chooseFifoEnrollment, packageUsage } from '../src/utils/enrollmentBalance.ts';
+import { isRevokedLesson, lessonMatchesStatusFilter, lessonReviewLabel } from '../src/utils/lessonStatus.ts';
 import {
   applyRevocationWrites,
   linkedAdjustmentGuidance,
@@ -514,6 +515,61 @@ assert.ok(linkedAdjustmentGuidance(parsedLinked)?.includes('撤销撤回'));
   assert.equal(packageUsage(next.enrollments[0], next.lessons).formalRemaining, 0);
   assert.equal(chooseFifoEnrollment(next.enrollments, next.lessons, 'zhou', '吉他').enrollment, null);
   assert.equal(next.adjustments.length, 0);
+}
+
+// 剩余课时只减已通过。撤回 1 节后立刻从 15 变为 16，撤销撤回再回到 15。
+// 已撤回和普通已拒绝用不同文案，筛选也不会混在一起。同一份计划套用两次不会多退一节。
+{
+  const teachers = [ye()];
+  const pack = enrollment({ id: 'pack', price: 8000, formalLessons: 20, commissionPeriod: '2026-09', course: '声乐初级' });
+  const approved = (id: string, date: string) => lesson({
+    id,
+    enrollmentId: 'pack',
+    date,
+    course: '声乐初级',
+    studentName: '李可雨',
+  });
+  const snapshot: SchoolSnapshot = {
+    students: [student({ id: 'tang', name: '李可雨', formalLessons: 15, giftedLessons: 0 })],
+    enrollments: [pack],
+    lessons: [
+      approved('a', '2026-11-16'),
+      approved('b', '2026-11-18'),
+      approved('c', '2026-11-20'),
+      approved('d', '2026-11-22'),
+      approved('e', '2026-10-20'),
+      lesson({ id: 'denied', enrollmentId: 'pack', date: '2026-11-28', course: '声乐初级', status: 'rejected', studentName: '李可雨' }),
+    ],
+    adjustments: [],
+  };
+  assert.equal(packageUsage(pack, snapshot.lessons).formalRemaining, 15);
+  assert.equal(lessonReviewLabel(snapshot.lessons.find(item => item.id === 'denied')!), '已拒绝');
+  assert.equal(lessonMatchesStatusFilter(snapshot.lessons.find(item => item.id === 'denied')!, 'rejected'), true);
+  assert.equal(lessonMatchesStatusFilter(snapshot.lessons.find(item => item.id === 'denied')!, 'revoked'), false);
+  assert.equal(isRevokedLesson(snapshot.lessons.find(item => item.id === 'denied')), false);
+
+  const plan = planLessonRevocation(context(snapshot, teachers), ['e']);
+  assert.equal(plan.ready, true);
+  const next = apply(snapshot, plan);
+  const revoked = next.lessons.find(item => item.id === 'e')!;
+  assert.equal(packageUsage(pack, next.lessons).formalRemaining, 16);
+  assert.equal(next.students[0].formalLessons, 16);
+  assert.equal(lessonReviewLabel(revoked), '已撤回');
+  assert.equal(isRevokedLesson(revoked), true);
+  assert.equal(lessonMatchesStatusFilter(revoked, 'revoked'), true);
+  assert.equal(lessonMatchesStatusFilter(revoked, 'rejected'), false);
+  assert.equal(lessonMatchesStatusFilter(revoked, 'all'), true);
+  assert.equal(lessonReviewLabel(next.lessons.find(item => item.id === 'denied')!), '已拒绝');
+
+  const twice = apply(next, plan);
+  assert.equal(twice.students[0].formalLessons, 16);
+  assert.equal(packageUsage(pack, twice.lessons).formalRemaining, 16);
+
+  const undone = apply(next, planUndoRevocation(context(next, teachers), { revocationId: plan.revocationId }));
+  assert.equal(packageUsage(pack, undone.lessons).formalRemaining, 15);
+  assert.equal(undone.students[0].formalLessons, 15);
+  assert.equal(lessonReviewLabel(undone.lessons.find(item => item.id === 'e')!), '已通过');
+  assert.equal(isRevokedLesson(undone.lessons.find(item => item.id === 'e')), false);
 }
 
 console.log('lesson revocation checks passed');
