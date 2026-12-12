@@ -16,14 +16,18 @@ import {
   teacherBasePay,
 } from '../utils/payroll';
 import { formalPackageSummary, lockedQuote, lockedRateText, nextFormalFee, packageUsage, studentMatchesCategory } from '../utils/enrollmentBalance';
-import { linkedAdjustmentGuidance, planUndoRevocation, revocationBlockReason, type RevocationPlan, type RevocationWrites } from '../utils/lessonRevocation';
+import { applyRevocationWrites, linkedAdjustmentGuidance, planUndoRevocation, revocationBlockReason, type RevocationPlan, type RevocationWrites } from '../utils/lessonRevocation';
+import { isRevokedLesson, lessonMatchesStatusFilter } from '../utils/lessonStatus';
+import { useDashboardPreview } from '../preview/dashboardPreview';
 import type { StudentCategory } from '../utils/enrollmentBalance';
 import { countedStageLessonIds, lessonKindClass, lessonKindLabel, unlimitedPhase } from '../utils/unlimitedStage';
 import { shortId, formatDate, formatDateDisplay } from '../utils/helpers';
 import type { Teacher, Student, Enrollment, LessonRecord, ScheduleAppointment, LeaveRecord, PayrollAdjustment } from '../types';
 import DataBoard from '../components/DataBoard';
 import LessonRevocationDialog from '../components/LessonRevocationDialog';
+import LessonStatusBadge from '../components/LessonStatusBadge';
 import PayrollDeductionList from '../components/PayrollDeductionList';
+import RestoreLessonButton from '../components/RestoreLessonButton';
 import { ArchiveGap, LessonPackageNote, sortedEnrollments, studentComputedRemaining, StudentCategoryFilter } from '../components/PackageDisplay';
 import ManagerLeavePanel from '../components/ManagerLeavePanel';
 import { storeMatchesFilter } from '../utils/leave';
@@ -35,18 +39,19 @@ import {
 type Tab = 'overview' | 'board' | 'teachers' | 'students' | 'schedule' | 'leave' | 'finance' | 'salary';
 
 export default function ManagerDashboard() {
+  const preview = useDashboardPreview();
   const { user, logout } = useAuth();
   const [storeFilter, setStoreFilter] = useState<string>('all');
-  const [tab, setTab] = useState<Tab>('overview');
+  const [tab, setTab] = useState<Tab>(preview?.managerTab ?? 'overview');
 
-  // Data
-  const [teachers, setTeachers] = useState<Teacher[]>([]);
-  const [students, setStudents] = useState<Student[]>([]);
-  const [enrollments, setEnrollments] = useState<Enrollment[]>([]);
-  const [lessons, setLessons] = useState<LessonRecord[]>([]);
-  const [schedules, setSchedules] = useState<ScheduleAppointment[]>([]);
-  const [leaves, setLeaves] = useState<LeaveRecord[]>([]);
-  const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>([]);
+  // Data。本地预览直接用内存里的撤回结果，不订阅 Firestore。
+  const [teachers, setTeachers] = useState<Teacher[]>(() => preview?.teachers ?? []);
+  const [students, setStudents] = useState<Student[]>(() => preview?.students ?? []);
+  const [enrollments, setEnrollments] = useState<Enrollment[]>(() => preview?.enrollments ?? []);
+  const [lessons, setLessons] = useState<LessonRecord[]>(() => preview?.lessons ?? []);
+  const [schedules, setSchedules] = useState<ScheduleAppointment[]>(() => preview?.schedules ?? []);
+  const [leaves, setLeaves] = useState<LeaveRecord[]>(() => preview?.leaves ?? []);
+  const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>(() => preview?.adjustments ?? []);
 
   // Modals
   const [showAddTeacher, setShowAddTeacher] = useState(false);
@@ -67,13 +72,13 @@ export default function ManagerDashboard() {
   const [enrollmentForm, setEnrollmentForm] = useState({ studentId: '', studentName: '', course: '', courseType: 'fixed' as string, price: '', teacherId: '', storeId: 'dongguan' as string, formalLessons: '', giftedLessons: '0', isUnlimited: 'false' as string });
   const [searchTerm, setSearchTerm] = useState('');
   const [archiveCategory, setArchiveCategory] = useState<StudentCategory>('all');
-  const [selectedStudent, setSelectedStudent] = useState<string | null>(null);
+  const [selectedStudent, setSelectedStudent] = useState<string | null>(preview?.selectedStudentId ?? null);
   const [editEnrollment, setEditEnrollment] = useState<string | null>(null);
   const [editPrice, setEditPrice] = useState('');
   const [editFormal, setEditFormal] = useState('');
   const [editGifted, setEditGifted] = useState('');
   const [editUnlimited, setEditUnlimited] = useState('false');
-  const [lessonFilter, setLessonFilter] = useState('all');
+  const [lessonFilter, setLessonFilter] = useState(preview?.lessonFilter ?? 'all');
   const [courseFilter, setCourseFilter] = useState('all'); // all | unlimited | regular
 
   // Period
@@ -86,6 +91,7 @@ export default function ManagerDashboard() {
 
   // 监听所有数据（整批替换防竞态）
   useEffect(() => {
+    if (preview) return;
     const col = (name: string, store: string) => collection(db, `${name}_${store}`);
 
     // 老师不分店 — 整批替换
@@ -194,7 +200,7 @@ export default function ManagerDashboard() {
     });
 
     return () => unsubs.forEach(u => u());
-  }, []);
+  }, [preview]);
 
   // 过滤
   const filteredData = <T extends { storeId?: string }>(arr: T[]) => {
@@ -202,8 +208,23 @@ export default function ManagerDashboard() {
     return arr.filter(x => x.storeId === storeFilter);
   };
 
+  const blockPreviewWrite = () => {
+    if (!preview) return false;
+    setToastMsg('本地预览，不会写入云端');
+    return true;
+  };
+
+  const applyLocalRevocation = (writes: RevocationWrites) => {
+    // 补丁里的课时是计划时算出的绝对值，重复套用不会再加一节。
+    setLessons(prev => applyRevocationWrites({ lessons: prev, students: [], enrollments: [], adjustments: [] }, writes).lessons);
+    setStudents(prev => applyRevocationWrites({ lessons: [], students: prev, enrollments: [], adjustments: [] }, writes).students);
+    setEnrollments(prev => applyRevocationWrites({ lessons: [], students: [], enrollments: prev, adjustments: [] }, writes).enrollments);
+    setAdjustments(prev => applyRevocationWrites({ lessons: [], students: [], enrollments: [], adjustments: prev }, writes).adjustments);
+  };
+
   // ---- 店长操作：审核消课 ----
   const handleApproveLesson = async (lessonId: string) => {
+    if (blockPreviewWrite()) return;
     const lesson = lessons.find(l => l.id === lessonId);
     if (!lesson) { setToastMsg('未找到消课记录'); return; }
     const s = STORES.find(x => x.id === lesson.storeId);
@@ -258,6 +279,7 @@ export default function ManagerDashboard() {
   };
 
   const handleRejectLesson = async (lessonId: string) => {
+    if (blockPreviewWrite()) return;
     const lesson = lessons.find(l => l.id === lessonId);
     if (!lesson) { setToastMsg('未找到消课记录'); return; }
     const s = STORES.find(x => x.id === lesson.storeId);
@@ -285,6 +307,7 @@ export default function ManagerDashboard() {
   // ---- 添加老师 ----
   const handleAddTeacher = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (blockPreviewWrite()) return;
     if (!teacherForm.name.trim()) return;
     try {
       const t: Teacher = { id: shortId(), name: teacherForm.name.trim(), storeId: teacherForm.storeId as any, role: 'teacher' };
@@ -304,6 +327,7 @@ export default function ManagerDashboard() {
   // ---- 添加学生 ----
   const handleAddStudent = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (blockPreviewWrite()) return;
     const stu: Student = {
       id: shortId(), name: studentForm.name, phone: studentForm.phone,
       storeId: studentForm.storeId as any, teacherId: studentForm.teacherId,
@@ -320,6 +344,7 @@ export default function ManagerDashboard() {
   // ---- 添加报名 ----
   const handleAddEnrollment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (blockPreviewWrite()) return;
     const price = Number(enrollmentForm.price);
     const teacher = teachers.find(t => t.id === enrollmentForm.teacherId);
     if (!teacher) { setToastMsg("请先选择老师"); return; }
@@ -414,6 +439,7 @@ export default function ManagerDashboard() {
 
   // ---- 删除老师 ----
   const handleDeleteTeacher = async (teacherId: string) => {
+    if (blockPreviewWrite()) return;
     try {
       await deleteDoc(doc(db, 'teachers', teacherId));
       setToastMsg('老师已删除');
@@ -423,6 +449,7 @@ export default function ManagerDashboard() {
 
   // ---- 删除学生 ----
   const handleDeleteStudent = async (studentId: string) => {
+    if (blockPreviewWrite()) return;
     const stu = students.find(s => s.id === studentId);
     if (!stu) return;
     try {
@@ -443,6 +470,7 @@ export default function ManagerDashboard() {
 
   // ---- 无限课时过半审核 ----
   const handleApproveHalf = async (enrollmentId: string) => {
+    if (blockPreviewWrite()) return;
     const enrollment = enrollments.find(e => e.id === enrollmentId);
     if (!enrollment) { setToastMsg('未找到该报名记录'); return; }
     try {
@@ -454,6 +482,7 @@ export default function ManagerDashboard() {
 
   const handleAddDeduction = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (blockPreviewWrite()) return;
     if (savingDeduction) return;
     const teacher = teachers.find(t => t.id === deductionForm.teacherId);
     const amount = roundMoney(Number(deductionForm.amount));
@@ -502,6 +531,7 @@ export default function ManagerDashboard() {
   };
 
   const handleDeleteDeduction = async (item: PayrollAdjustment) => {
+    if (blockPreviewWrite()) return;
     const guidance = linkedAdjustmentGuidance(item);
     if (guidance) {
       setToastMsg(guidance);
@@ -533,6 +563,10 @@ export default function ManagerDashboard() {
     if (ops > 450) {
       throw new Error('一次撤回的课时太多，请分成几次操作');
     }
+    if (preview) {
+      applyLocalRevocation(writes);
+      return;
+    }
     const batch = writeBatch(db);
     const asFirestore = (patch: Record<string, unknown>) => {
       const out: Record<string, unknown> = {};
@@ -555,6 +589,7 @@ export default function ManagerDashboard() {
       batch.delete(doc(db, PAYROLL_ADJUSTMENTS_COLLECTION, id));
     }
     await batch.commit();
+    applyLocalRevocation(writes);
   };
 
   const handleConfirmRevocation = async (plan: RevocationPlan) => {
@@ -798,6 +833,7 @@ export default function ManagerDashboard() {
                   </div>
                   <button onClick={() => {
                     const s = STORES.find(x => x.id === storeFilter);
+                    if (blockPreviewWrite()) return;
                     if (!s || !confirm(`确定清空 ${s.name} 的所有报名数据？此操作不可撤销！`)) return;
                     const toDelete = enrollments.filter(e => e.storeId === s.id);
                     (async () => {
@@ -1022,14 +1058,25 @@ export default function ManagerDashboard() {
                 <option value="all">全部状态</option>
                 <option value="pending">待审核</option>
                 <option value="approved">已通过</option>
+                <option value="revoked">已撤回</option>
                 <option value="rejected">已拒绝</option>
               </select>
               <span className="text-xs text-slate-400">{lessons.filter(l => (storeFilter === 'all' || l.storeId === storeFilter)).length} 条</span>
             </div>
             <div className="space-y-2">
+              {lessons.some(l => (storeFilter === 'all' || l.storeId === storeFilter) && isRevokedLesson(l)) && (
+                <div className="mb-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 leading-5">
+                  已撤回的课在列表里单独标出。点该条上的「恢复课时」，就会撤销撤回，学生剩余课时随即减回。筛选里选「已撤回」可以只看这些记录。
+                </div>
+              )}
+              {preview && (
+                <div data-testid="preview-banner" className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 leading-5">
+                  本地预览，不会写入云端。按已通过消课，{preview.studentName} 剩余正式课时 {studentComputedRemaining(enrollments, lessons, preview.studentId)} 节（撤回前是 {preview.beforeRemaining} 节）。
+                </div>
+              )}
               {lessons.filter(l => {
                 const matchStore = storeFilter === 'all' || l.storeId === storeFilter;
-                const matchStatus = lessonFilter === 'all' || l.status === lessonFilter;
+                const matchStatus = lessonMatchesStatusFilter(l, lessonFilter);
                 // 判断是否无限课时课程（通过 enrollment 关联）
                 const en = enrollments.find(e => e.id === l.enrollmentId);
                 const isUnlimitedCourse = en ? en.isUnlimited === true : (l.course?.includes('钢琴') || false);
@@ -1054,8 +1101,9 @@ export default function ManagerDashboard() {
                   return calcLessonFee(en.price, resolveTeacherCommission(lessonTeacher, eTotal).rate, en.formalLessons);
                 })();
                 const shownCommission = correctAmount > 0 ? correctAmount : (l.commissionAmount || 0);
+                const revoked = isRevokedLesson(l);
                 return (
-                <div key={l.id} className={`bg-white rounded-xl p-3 border flex items-start justify-between gap-2 ${l.status === 'pending' ? 'border-amber-300' : 'border-slate-200'}`}>
+                <div key={l.id} data-testid={revoked ? 'manager-revoked-lesson' : undefined} className={`rounded-xl p-3 border flex items-start justify-between gap-2 ${l.status === 'pending' ? 'bg-white border-amber-300' : revoked ? 'bg-rose-50/70 border-rose-300' : 'bg-white border-slate-200'}`}>
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-medium text-sm">{l.studentName}</span>
@@ -1069,15 +1117,20 @@ export default function ManagerDashboard() {
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
                       {lessonTeacher?.name}老师 · {l.date}
-                      {shownCommission > 0 && ` · 提成${formatMoney(shownCommission)}`}
+                      {revoked ? ' · 已退回，不计入提成' : shownCommission > 0 ? ` · 提成${formatMoney(shownCommission)}` : ''}
                     </div>
+                    {revoked && (
+                      <div className="text-xs text-rose-700 mt-1 leading-5" data-testid="revoked-remaining">
+                        已退回 1 节{l.type === 'gifted' ? '赠送课' : '正式课'} · {l.studentName}剩余正式课时 {studentComputedRemaining(enrollments, lessons, l.studentId)} 节
+                      </div>
+                    )}
                     <LessonPackageNote
                       lesson={l}
                       enrollment={en}
                       enrollments={enrollments}
                       lessons={lessons}
                       teacher={lessonTeacher}
-                      formulaFee={correctAmount}
+                      formulaFee={revoked ? 0 : correctAmount}
                     />
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -1095,14 +1148,10 @@ export default function ManagerDashboard() {
                     {l.status === 'approved' && revocationBlockReason(l, revocationContext) && (
                       <span className="text-[10px] text-slate-400">不支持单节撤回</span>
                     )}
-                    {l.status === 'approved' && <span className="text-[10px] bg-green-50 text-green-600 px-2 py-0.5 rounded">已通过</span>}
-                    {l.revocationId && l.status === 'rejected' && (
-                      <>
-                        <span className="text-[10px] bg-rose-50 text-rose-600 px-2 py-0.5 rounded">已撤回</span>
-                        <button type="button" onClick={() => { void handleUndoRevocation(l.revocationId!); }} className="text-[10px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded">撤销撤回</button>
-                      </>
+                    <LessonStatusBadge lesson={l} />
+                    {revoked && l.revocationId && (
+                      <RestoreLessonButton onClick={() => { void handleUndoRevocation(l.revocationId!); }} />
                     )}
-                    {l.status === 'rejected' && !l.revocationId && <span className="text-[10px] bg-red-50 text-red-600 px-2 py-0.5 rounded">已拒绝</span>}
                   </div>
                 </div>
               )})}
@@ -1125,6 +1174,11 @@ export default function ManagerDashboard() {
         {/* ========== 薪资结算 ========== */}
         {tab === 'salary' && (
           <div>
+            {preview && (
+              <div data-testid="preview-banner" className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 leading-5">
+                本地预览，不会写入云端。按已通过消课，{preview.studentName} 剩余正式课时 {studentComputedRemaining(enrollments, lessons, preview.studentId)} 节（撤回前是 {preview.beforeRemaining} 节）。往期已发放的撤回会记在下面的扣款里，点「恢复课时」即可撤销。
+              </div>
+            )}
             <div className="flex items-center justify-between mb-4">
               <div>
                 <h2 className="font-bold text-sm">薪资结算</h2>
@@ -1439,6 +1493,7 @@ export default function ManagerDashboard() {
         const totalFormal = stuEnroll.reduce((s, e) => s + e.formalLessons, 0);
         const usedLessons = stuLessons.filter(l => l.status === 'approved' && l.type === 'formal').length;
         const computedRemaining = studentComputedRemaining(enrollments, lessons, stu.id);
+        const revokedCount = stuLessons.filter(isRevokedLesson).length;
         return (
           <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center z-50 p-4" onClick={() => setSelectedStudent(null)}>
             <div className="bg-white rounded-2xl p-5 w-full max-w-lg shadow-xl max-h-[80vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
@@ -1451,10 +1506,25 @@ export default function ManagerDashboard() {
               </div>
               <div className="grid grid-cols-2 gap-2 mb-4 text-center text-xs">
                 <div className="bg-indigo-50 rounded-xl py-3"><div className="text-lg font-bold text-indigo-700">{totalFormal}</div><div className="text-indigo-500">总课时</div></div>
-                <div className="bg-green-50 rounded-xl py-3"><div className="text-lg font-bold text-green-700">{computedRemaining}</div><div className="text-green-500">按消课剩余</div></div>
-                <div className="bg-amber-50 rounded-xl py-3"><div className="text-lg font-bold text-amber-700">{usedLessons}</div><div className="text-amber-500">已上课</div></div>
+                <div className="bg-green-50 rounded-xl py-3" data-testid="remaining-hours">
+                  <div className="text-lg font-bold text-green-700">{computedRemaining}</div>
+                  <div className="text-green-600 font-medium">剩余课时</div>
+                </div>
+                <div className="bg-amber-50 rounded-xl py-3">
+                  <div className="text-lg font-bold text-amber-700">{usedLessons}</div>
+                  <div className="text-amber-500">已上课</div>
+                  {revokedCount > 0 && <div className="text-[10px] text-rose-600">不含已撤回</div>}
+                </div>
                 <div className="bg-purple-50 rounded-xl py-3"><div className="text-lg font-bold text-purple-700">{stu.giftedLessons}</div><div className="text-purple-500">赠送剩余</div></div>
               </div>
+              {revokedCount > 0 && (
+                <p className="text-[11px] text-rose-700 mb-3">已撤回 {revokedCount} 节，课时已退回，不计入剩余课时和已上课。要改回去，在下面的消课历史里点「恢复课时」。</p>
+              )}
+              {preview && preview.studentId === stu.id && (
+                <p data-testid="preview-banner" className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1.5 mb-3">
+                  本地预览，不会写入云端。剩余课时现为 {computedRemaining} 节（撤回前是 {preview.beforeRemaining} 节）。
+                </p>
+              )}
               {stu.formalLessons !== computedRemaining && (
                 <p className="text-[11px] text-amber-700 mb-3">档案记录剩余 {stu.formalLessons} 节，按各报名已通过消课计算为 {computedRemaining} 节。未改档案。</p>
               )}
@@ -1490,12 +1560,14 @@ export default function ManagerDashboard() {
                             <input className="w-12 px-1.5 py-0.5 text-xs border rounded" type="number" value={editFormal} onChange={e2=>setEditFormal(e2.target.value)} placeholder="正式课" />
                             <input className="w-12 px-1.5 py-0.5 text-xs border rounded" type="number" value={editGifted} onChange={e2=>setEditGifted(e2.target.value)} placeholder="赠送" />
                             <button onClick={async()=>{
+                              if (blockPreviewWrite()) return;
                               const colRef=collection(db,`enrollments_${e.storeId}`);
                               await updateDoc(doc(colRef,e.id),{price:Number(editPrice),formalLessons:Number(editFormal),giftedLessons:Number(editGifted)} as any);
                               setToastMsg('已更新');setEditEnrollment(null);
                             }} className="px-2 py-0.5 bg-indigo-600 text-white rounded text-xs">保存</button>
                             <button onClick={()=>setEditEnrollment(null)} className="px-2 py-0.5 bg-slate-200 rounded text-xs">取消</button>
                             <button onClick={async()=>{
+                              if (blockPreviewWrite()) return;
                               if(!confirm('确定删除？'))return;
                               const colRef=collection(db,`enrollments_${e.storeId}`);
                               await deleteDoc(doc(colRef,e.id));
@@ -1526,16 +1598,23 @@ export default function ManagerDashboard() {
                     const quote = lockedQuote(enrollment, enrollments, lessonTeacher);
                     return calcLessonFee(enrollment.price, quote.rate, enrollment.formalLessons);
                   })();
+                  const revoked = isRevokedLesson(l);
                   return (
-                  <div key={l.id} className="text-xs py-1.5 px-2 bg-slate-50 rounded">
+                  <div key={l.id} data-testid={revoked ? 'manager-history-revoked' : undefined} className={`text-xs py-1.5 px-2 rounded ${revoked ? 'bg-rose-50 border border-rose-200' : 'bg-slate-50'}`}>
                     <div className="flex items-center justify-between gap-2">
-                      <span>{l.date}</span>
+                      <span>{l.date} · {l.course}</span>
                       <span className={`px-1.5 py-0.5 rounded ${lessonKindClass(l.type)}`}>{lessonKindLabel(l.type)}</span>
-                      <span className={`${l.status === 'approved' ? 'text-green-600' : l.status === 'pending' ? 'text-amber-600' : 'text-red-600'}`}>
-                        {l.status === 'approved' ? '已通过' : l.status === 'pending' ? '待审核' : '已拒绝'}
-                      </span>
+                      <LessonStatusBadge lesson={l} />
                     </div>
-                    <LessonPackageNote lesson={l} enrollment={enrollment} enrollments={enrollments} lessons={lessons} teacher={lessonTeacher} formulaFee={formulaFee} />
+                    {revoked && (
+                      <div className="mt-1.5 flex items-center justify-between gap-2">
+                        <span className="text-rose-700">已退回 1 节，剩余正式课时 {computedRemaining} 节</span>
+                        {l.revocationId && (
+                          <RestoreLessonButton onClick={() => { void handleUndoRevocation(l.revocationId!); }} />
+                        )}
+                      </div>
+                    )}
+                    <LessonPackageNote lesson={l} enrollment={enrollment} enrollments={enrollments} lessons={lessons} teacher={lessonTeacher} formulaFee={revoked ? 0 : formulaFee} />
                   </div>
                 );})}
                 {stuLessons.length === 0 && <p className="text-xs text-slate-400 text-center py-2">暂无消课记录</p>}
