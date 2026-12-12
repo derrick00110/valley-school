@@ -5,6 +5,11 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import LoginPage from './pages/LoginPage';
 import TeacherDashboard from './pages/TeacherDashboard';
 import ManagerDashboard from './pages/ManagerDashboard';
+import RevocationPreviewApp from './preview/RevocationPreviewApp';
+
+function revocationPreviewRequested(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('preview') === 'revocation';
+}
 
 function AppContent() {
   const { user, loading, authError } = useAuth();
@@ -42,6 +47,8 @@ export default function App() {
   const [init, setInit] = useState(false);
   useEffect(() => { setInit(true); }, []);
   if (!init) return <div style={{ minHeight: '100vh', background: '#f8fafc' }} />;
+  // 本地预览只用内存数据，不登录、不订阅、不写入 Firestore。
+  if (revocationPreviewRequested()) return <RevocationPreviewApp />;
 
   return (
     <AuthProvider>

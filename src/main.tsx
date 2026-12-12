@@ -1,6 +1,5 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import App from './App';
 import './index.css';
 
 // 错误边界：确保任何崩溃都能看到提示
@@ -16,13 +15,24 @@ function FallbackUI() {
   );
 }
 
-try {
-  ReactDOM.createRoot(document.getElementById('root')!).render(
-    <React.StrictMode>
-      <App />
-    </React.StrictMode>
-  );
-} catch (e) {
-  console.error('App crashed:', e);
-  ReactDOM.createRoot(document.getElementById('root')!).render(<FallbackUI />);
+const rootEl = document.getElementById('root')!;
+
+function mount(node: React.ReactNode) {
+  ReactDOM.createRoot(rootEl).render(<React.StrictMode>{node}</React.StrictMode>);
 }
+
+// 撤回课时预览不加载登录和 Firestore，避免连上生产库。
+const preview = new URLSearchParams(window.location.search).get('preview') === 'revocation';
+const loaded = preview ? import('./preview/RevocationPreviewApp') : import('./App');
+
+loaded.then(mod => {
+  try {
+    mount(<mod.default />);
+  } catch (e) {
+    console.error('App crashed:', e);
+    mount(<FallbackUI />);
+  }
+}).catch(e => {
+  console.error('App load failed:', e);
+  mount(<FallbackUI />);
+});

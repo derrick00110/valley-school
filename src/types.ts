@@ -63,6 +63,11 @@ export interface Enrollment {
   closeRequested?: boolean;
   status: 'active' | 'completed';
   createdAt: number;
+  /**
+   * 撤回课时时，若这份固定课时报名是已结课，会改回进行中，让退回的课时还能消。
+   * 撤销撤回、且没有别的未恢复课时时，再改回 completed。
+   */
+  reopenedFrom?: 'completed';
 }
 
 export interface LessonRecord {
@@ -80,6 +85,9 @@ export interface LessonRecord {
   approvedBy?: string;
   approvedAt?: number;
   createdAt: number;
+  /** 同一次「撤回课时」的批次号。撤销撤回后清掉。 */
+  revocationId?: string;
+  revokedAt?: number;
 }
 
 /**
@@ -99,6 +107,13 @@ export interface PayrollAdjustment {
   amount: number;
   note: string;
   createdAt?: number;
+  /**
+   * 撤回已发放课时时自动写入，关联被撤回的消课。
+   * 手工扣款（例如 ye-2026-11-tang-jiayi）没有这个字段。
+   */
+  lessonIds?: string[];
+  /** 与消课上的 revocationId 相同，用来整批撤销。手工扣款没有。 */
+  revocationId?: string;
 }
 
 export interface CommissionPeriod {

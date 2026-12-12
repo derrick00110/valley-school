@@ -59,6 +59,19 @@ export function readPayrollAdjustment(id: string, raw: Record<string, unknown> |
     amount,
     note: typeof raw.note === 'string' ? raw.note.trim() : '',
     createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : undefined,
+    ...readRevocationLink(raw),
+  };
+}
+
+/** 手工扣款没有这两个字段。脏数据直接丢掉，不影响原来的金额。 */
+function readRevocationLink(raw: Record<string, unknown>): Pick<PayrollAdjustment, 'lessonIds' | 'revocationId'> {
+  const lessonIds = Array.isArray(raw.lessonIds)
+    ? raw.lessonIds.filter((id): id is string => typeof id === 'string' && id.trim() !== '').map(id => id.trim())
+    : [];
+  const revocationId = typeof raw.revocationId === 'string' ? raw.revocationId.trim() : '';
+  return {
+    ...(lessonIds.length > 0 ? { lessonIds } : {}),
+    ...(revocationId ? { revocationId } : {}),
   };
 }
 

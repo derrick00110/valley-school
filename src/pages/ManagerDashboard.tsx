@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { db, APP_ID } from '../firebase';
-import { collection, onSnapshot, addDoc, updateDoc, doc, deleteDoc, setDoc } from 'firebase/firestore';
+import { collection, onSnapshot, addDoc, updateDoc, doc, deleteDoc, setDoc, writeBatch, deleteField } from 'firebase/firestore';
 import { STORES, getStore } from '../config';
 import { calcLessonFee, calcUnlimitedHalfCommission, calcUpgradeForLessons, commissionRateText, getCurrentPeriodInfo, formatMoney, resolveTeacherCommission } from '../utils/commission';
 import {
@@ -16,11 +16,13 @@ import {
   teacherBasePay,
 } from '../utils/payroll';
 import { formalPackageSummary, lockedQuote, lockedRateText, nextFormalFee, packageUsage, studentMatchesCategory } from '../utils/enrollmentBalance';
+import { linkedAdjustmentGuidance, planUndoRevocation, revocationBlockReason, type RevocationPlan, type RevocationWrites } from '../utils/lessonRevocation';
 import type { StudentCategory } from '../utils/enrollmentBalance';
 import { countedStageLessonIds, lessonKindClass, lessonKindLabel, unlimitedPhase } from '../utils/unlimitedStage';
 import { shortId, formatDate, formatDateDisplay } from '../utils/helpers';
 import type { Teacher, Student, Enrollment, LessonRecord, ScheduleAppointment, LeaveRecord, PayrollAdjustment } from '../types';
 import DataBoard from '../components/DataBoard';
+import LessonRevocationDialog from '../components/LessonRevocationDialog';
 import PayrollDeductionList from '../components/PayrollDeductionList';
 import { ArchiveGap, LessonPackageNote, sortedEnrollments, studentComputedRemaining, StudentCategoryFilter } from '../components/PackageDisplay';
 import ManagerLeavePanel from '../components/ManagerLeavePanel';
@@ -79,6 +81,8 @@ export default function ManagerDashboard() {
   const [periodFilter, setPeriodFilter] = useState<'current' | 'all'>('current');
   const [deductionForm, setDeductionForm] = useState({ teacherId: '', period: '', amount: '', note: '' });
   const [savingDeduction, setSavingDeduction] = useState(false);
+  const [showRevoke, setShowRevoke] = useState(false);
+  const [revokeSeed, setRevokeSeed] = useState<string[]>([]);
 
   // 监听所有数据（整批替换防竞态）
   useEffect(() => {
@@ -498,12 +502,92 @@ export default function ManagerDashboard() {
   };
 
   const handleDeleteDeduction = async (item: PayrollAdjustment) => {
+    const guidance = linkedAdjustmentGuidance(item);
+    if (guidance) {
+      setToastMsg(guidance);
+      return;
+    }
     if (!window.confirm('删除这条扣款？课时提成、总提成和应发会加回这笔金额。')) return;
     try {
       await deleteDoc(doc(collection(db, PAYROLL_ADJUSTMENTS_COLLECTION), item.id));
       setToastMsg('已删除扣款，工资已加回');
     } catch (err: any) {
       setToastMsg(`删除失败：${err?.message || '请检查权限'}`);
+    }
+  };
+
+  const revocationContext = { lessons, enrollments, students, teachers, adjustments };
+
+  const openRevoke = (ids: string[]) => {
+    setRevokeSeed(ids);
+    setShowRevoke(true);
+  };
+
+  const commitRevocation = async (writes: RevocationWrites) => {
+    const ops = writes.lessonUpdates.length
+      + writes.studentUpdates.length
+      + writes.enrollmentUpdates.length
+      + writes.adjustmentsToCreate.length
+      + writes.adjustmentIdsToDelete.length;
+    if (ops === 0) return;
+    if (ops > 450) {
+      throw new Error('一次撤回的课时太多，请分成几次操作');
+    }
+    const batch = writeBatch(db);
+    const asFirestore = (patch: Record<string, unknown>) => {
+      const out: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(patch)) out[key] = value === null ? deleteField() : value;
+      return out;
+    };
+    for (const item of writes.lessonUpdates) {
+      batch.update(doc(db, `lessons_${item.storeId}`, item.id), asFirestore(item.patch));
+    }
+    for (const item of writes.studentUpdates) {
+      batch.update(doc(db, `students_${item.storeId}`, item.id), asFirestore(item.patch));
+    }
+    for (const item of writes.enrollmentUpdates) {
+      batch.update(doc(db, `enrollments_${item.storeId}`, item.id), asFirestore(item.patch));
+    }
+    for (const item of writes.adjustmentsToCreate) {
+      batch.set(doc(db, PAYROLL_ADJUSTMENTS_COLLECTION, item.id), item);
+    }
+    for (const id of writes.adjustmentIdsToDelete) {
+      batch.delete(doc(db, PAYROLL_ADJUSTMENTS_COLLECTION, id));
+    }
+    await batch.commit();
+  };
+
+  const handleConfirmRevocation = async (plan: RevocationPlan) => {
+    if (!plan.ready) {
+      const message = plan.summaryError || '请先勾选可以撤回的课时';
+      setToastMsg(message);
+      throw new Error(message);
+    }
+    try {
+      await commitRevocation(plan);
+    } catch (err: any) {
+      const message = `撤回失败：${err?.message || '请检查权限'}`;
+      setToastMsg(message);
+      throw new Error(message);
+    }
+    const deducted = plan.totalDeduction > 0 ? `，本周期扣款 ${formatMoney(plan.totalDeduction)}` : '';
+    const auto = plan.currentAutoAmount > 0 ? `，当前课时提成自动减少 ${formatMoney(plan.currentAutoAmount)}` : '';
+    setToastMsg(`已撤回 ${plan.lines.length} 节，退回课时${deducted}${auto}`);
+    setShowRevoke(false);
+  };
+
+  const handleUndoRevocation = async (revocationId: string) => {
+    const plan = planUndoRevocation(revocationContext, { revocationId });
+    if (!plan.ready) {
+      setToastMsg(plan.error);
+      return;
+    }
+    if (!window.confirm(`撤销这次撤回？将恢复 ${plan.lessonCount} 节为已通过，学生课时相应减回，并删除关联扣款。`)) return;
+    try {
+      await commitRevocation(plan);
+      setToastMsg(`已撤销撤回，恢复 ${plan.lessonCount} 节`);
+    } catch (err: any) {
+      setToastMsg(`撤销失败：${err?.message || '请检查权限'}`);
     }
   };
 
@@ -915,10 +999,19 @@ export default function ManagerDashboard() {
         {/* ========== 财务审核 ========== */}
         {tab === 'finance' && (
           <div>
-            <h2 className="font-bold text-sm mb-4">
-              消课审核
-              {allPending.length > 0 && <span className="ml-2 text-xs bg-red-100 text-red-600 px-2 py-0.5 rounded">{allPending.length} 条待审核</span>}
-            </h2>
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <h2 className="font-bold text-sm">
+                消课审核
+                {allPending.length > 0 && <span className="ml-2 text-xs bg-red-100 text-red-600 px-2 py-0.5 rounded">{allPending.length} 条待审核</span>}
+              </h2>
+              <button
+                type="button"
+                onClick={() => openRevoke([])}
+                className="px-3 py-1.5 bg-rose-50 text-rose-700 border border-rose-100 rounded-lg text-xs font-medium"
+              >
+                撤回课时
+              </button>
+            </div>
             <div className="flex flex-wrap items-center gap-2 mb-3">
               <select className="px-2 py-1 bg-slate-50 border rounded-lg text-xs outline-none" value={courseFilter} onChange={e => setCourseFilter(e.target.value)}>
                 <option value="all">全部课程</option>
@@ -996,8 +1089,20 @@ export default function ManagerDashboard() {
                           className="p-1.5 bg-red-50 text-red-600 rounded-lg hover:bg-red-100"><XCircle size={16} /></button>
                       </>
                     )}
+                    {l.status === 'approved' && !revocationBlockReason(l, revocationContext) && (
+                      <button type="button" onClick={() => openRevoke([l.id])} className="text-[10px] bg-rose-50 text-rose-600 px-2 py-0.5 rounded">撤回</button>
+                    )}
+                    {l.status === 'approved' && revocationBlockReason(l, revocationContext) && (
+                      <span className="text-[10px] text-slate-400">不支持单节撤回</span>
+                    )}
                     {l.status === 'approved' && <span className="text-[10px] bg-green-50 text-green-600 px-2 py-0.5 rounded">已通过</span>}
-                    {l.status === 'rejected' && <span className="text-[10px] bg-red-50 text-red-600 px-2 py-0.5 rounded">已拒绝</span>}
+                    {l.revocationId && l.status === 'rejected' && (
+                      <>
+                        <span className="text-[10px] bg-rose-50 text-rose-600 px-2 py-0.5 rounded">已撤回</span>
+                        <button type="button" onClick={() => { void handleUndoRevocation(l.revocationId!); }} className="text-[10px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded">撤销撤回</button>
+                      </>
+                    )}
+                    {l.status === 'rejected' && !l.revocationId && <span className="text-[10px] bg-red-50 text-red-600 px-2 py-0.5 rounded">已拒绝</span>}
                   </div>
                 </div>
               )})}
@@ -1031,15 +1136,24 @@ export default function ManagerDashboard() {
                   {periodFilter === 'current' ? '仅当前周期' : '全部数据'}
                 </button>
               </div>
-              <button className="flex items-center gap-1 px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-medium">
-                <Download size={14} /> 导出报表
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openRevoke([])}
+                  className="px-3 py-1.5 bg-rose-50 text-rose-700 border border-rose-100 rounded-lg text-xs font-medium"
+                >
+                  撤回课时
+                </button>
+                <button type="button" className="flex items-center gap-1 px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-medium">
+                  <Download size={14} /> 导出报表
+                </button>
+              </div>
             </div>
 
             <form onSubmit={handleAddDeduction} className="bg-white rounded-xl border border-slate-200 p-4 mb-4 space-y-3">
               <div>
                 <h3 className="text-sm font-bold text-slate-800">添加扣款</h3>
-                <p className="text-[11px] text-slate-400 mt-0.5">从所选周期的课时提成中扣除，总提成和应发一起减少。删除记录后金额加回，不改消课。</p>
+                <p className="text-[11px] text-slate-400 mt-0.5">从所选周期的课时提成中扣除，总提成和应发一起减少。删除记录后金额加回，不改消课。已通过的课时请用「撤回课时」，会退回学生课时并按锁定比例自动扣款；这里仍可手工填写金额。</p>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                 <label className="text-xs text-slate-500">
@@ -1163,6 +1277,10 @@ export default function ManagerDashboard() {
                     items={t.deductions}
                     showPeriod={periodFilter === 'all'}
                     onDelete={handleDeleteDeduction}
+                    onUndo={item => {
+                      if (item.revocationId) void handleUndoRevocation(item.revocationId);
+                      else setToastMsg(linkedAdjustmentGuidance(item) || '找不到这次撤回');
+                    }}
                   />
                 </div>
               ))}
@@ -1444,6 +1562,21 @@ export default function ManagerDashboard() {
             </div>
           </div>
         </div>
+      )}
+
+      {showRevoke && (
+        <LessonRevocationDialog
+          key={revokeSeed.join(',') || 'none'}
+          lessons={lessons}
+          enrollments={enrollments}
+          students={students}
+          teachers={teachers}
+          adjustments={adjustments}
+          storeFilter={storeFilter}
+          initialSelectedIds={revokeSeed}
+          onClose={() => setShowRevoke(false)}
+          onConfirm={handleConfirmRevocation}
+        />
       )}
 
       {/* ========== 删除学生确认弹窗 ========== */}
