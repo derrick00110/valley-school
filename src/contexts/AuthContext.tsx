@@ -4,6 +4,7 @@ import { auth, db, firebaseReady } from '../firebase';
 import { signInAnonymously, onAuthStateChanged } from 'firebase/auth';
 import { collection, onSnapshot } from 'firebase/firestore';
 import type { Teacher } from '../types';
+import { readLocalCacheSync, writeLocalCacheSync } from '../data/localCache';
 
 interface AuthUser {
   uid: string;
@@ -28,7 +29,7 @@ export const AuthContext = createContext<AuthContextType>(null!);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<any>(null);
-  const [teachers, setTeachers] = useState<Teacher[]>([]);
+  const [teachers, setTeachers] = useState<Teacher[]>(() => readLocalCacheSync<Teacher[]>('teachers') ?? []);
   const [authError, setAuthError] = useState('');
   const [sessionUser, setSessionUser] = useState<AuthUser | null>(() => {
     try {
@@ -50,6 +51,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setAuthError('Firebase 未初始化，请确认配置文件正确');
       clearTimeout(timeout);
       return;
+    }
+
+    // 有教师缓存时先结束首屏等待，后台继续匿名登录和刷新名单。
+    if ((readLocalCacheSync<Teacher[]>('teachers') ?? []).length > 0) {
+      setLoading(false);
     }
 
     let cancelled = false;
@@ -98,6 +104,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             try { list.push({ id: d.id, ...d.data() } as Teacher); } catch {}
           });
           setTeachers(list);
+          writeLocalCacheSync('teachers', list);
           setLoading(false);
         },
         (err) => {
