@@ -1,7 +1,12 @@
 // ===================== Firebase 初始化 =====================
 import { initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+} from 'firebase/firestore';
 
 const firebaseConfig = {
   apiKey: "AIzaSyC2d7pmrUvayDP-sp7ecc05JmcT4okJ7QA",
@@ -23,7 +28,14 @@ export let firebaseReady = false;
 try {
   app = initializeApp(firebaseConfig);
   auth = getAuth(app);
-  db = getFirestore(app);
+  try {
+    // 浏览器持久缓存：再次打开时先用本地副本，减少重复计费读取。
+    db = initializeFirestore(app, {
+      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+    });
+  } catch {
+    db = getFirestore(app);
+  }
   firebaseReady = true;
   console.log('✅ Firebase 初始化成功');
 } catch (e) {

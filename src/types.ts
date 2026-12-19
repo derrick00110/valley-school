@@ -141,6 +141,7 @@ export interface ScheduleAppointment {
   studentName: string;
   course: string;
   teacherId: string;
+  teacherName?: string;
   storeId: StoreId;
   date: string;
   startTime: string;

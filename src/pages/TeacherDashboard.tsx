@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { db, APP_ID } from '../firebase';
-import { collection, onSnapshot, updateDoc, doc, setDoc, deleteDoc, query, where } from 'firebase/firestore';
+import { collection, updateDoc, doc, setDoc, deleteDoc } from 'firebase/firestore';
 import { STORES } from '../config';
 import { calcLessonFee, calcUnlimitedHalfCommission, calcUpgradeForLessons, commissionRateText, formatMoney, getCurrentPeriodInfo, resolveTeacherCommission } from '../utils/commission';
 import {
@@ -23,7 +23,13 @@ import LessonStatusBadge from '../components/LessonStatusBadge';
 import type { StudentCategory } from '../utils/enrollmentBalance';
 import { isRevokedLesson } from '../utils/lessonStatus';
 import { useDashboardPreview } from '../preview/dashboardPreview';
-import { isConfirmedLeaveDay, leaveCollection, leaveEnabledFor } from '../utils/leave';
+import { isConfirmedLeaveDay, leaveEnabledFor } from '../utils/leave';
+import { useTeacherSchoolData } from '../data/useSchoolData';
+import { currentPeriodDateBounds, lessonInCurrentView } from '../data/queries';
+import DashboardSkeleton from '../components/DashboardSkeleton';
+import LoadMoreBar from '../components/LoadMoreBar';
+import HistoryScopeBar from '../components/HistoryScopeBar';
+import { usePagedList } from '../hooks/usePagedList';
 import {
   Calendar, Users, BookOpen, DollarSign, LogOut, Clock, CheckCircle,
   Plus, Music, ChevronLeft, ChevronRight, AlertCircle, Loader2, Building2, Trash2, Umbrella
@@ -37,21 +43,42 @@ export default function TeacherDashboard() {
   const teachers = preview?.teachers ?? authTeachers;
   const teacherId = preview?.teacherId || user?.teacherId || '';
   const teacherName = preview?.teacherName || user?.teacherName || '';
-  const storeId = preview?.storeId || user?.storeId || 'dongguan';
+  const storeId = (preview?.storeId || user?.storeId || 'dongguan') as StoreId;
   const store = STORES.find(s => s.id === storeId)!;
   const teacherProfile = teachers.find(t => t.id === teacherId);
   const commissionFor = (revenue: number) => resolveTeacherCommission(teacherProfile, revenue);
 
   const [tab, setTab] = useState<Tab>(preview?.teacherTab ?? 'schedule');
 
-  // Data。本地预览直接用内存里的撤回结果，不订阅 Firestore。
-  const [students, setStudents] = useState<Student[]>(() => preview?.students ?? []);
-  const [enrollments, setEnrollments] = useState<Enrollment[]>(() => preview?.enrollments ?? []);
-  const [lessons, setLessons] = useState<LessonRecord[]>(() => preview?.lessons ?? []);
-  const [schedules, setSchedules] = useState<ScheduleAppointment[]>(() => preview?.schedules ?? []);
-  const [leaves, setLeaves] = useState<LeaveRecord[]>(() => preview?.leaves ?? []);
-  const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>(() => preview?.adjustments ?? []);
   const showLeave = leaveEnabledFor({ id: teacherId, storeId });
+  const [showLessonHistory, setShowLessonHistory] = useState(false);
+  const periodBounds = currentPeriodDateBounds();
+  const live = useTeacherSchoolData({
+    enabled: !preview && Boolean(teacherId),
+    teacherId,
+    storeId,
+    loadLeave: showLeave,
+  });
+
+  // Data。本地预览直接用内存里的撤回结果，不订阅 Firestore。
+  const [previewStudents, setPreviewStudents] = useState<Student[]>(() => preview?.students ?? []);
+  const [previewEnrollments, setPreviewEnrollments] = useState<Enrollment[]>(() => preview?.enrollments ?? []);
+  const [previewLessons, setPreviewLessons] = useState<LessonRecord[]>(() => preview?.lessons ?? []);
+  const [previewSchedules, setPreviewSchedules] = useState<ScheduleAppointment[]>(() => preview?.schedules ?? []);
+  const [previewLeaves, setPreviewLeaves] = useState<LeaveRecord[]>(() => preview?.leaves ?? []);
+  const [previewAdjustments, setPreviewAdjustments] = useState<PayrollAdjustment[]>(() => preview?.adjustments ?? []);
+  const students = preview ? previewStudents : live.students;
+  const enrollments = preview ? previewEnrollments : live.enrollments;
+  const lessons = preview ? previewLessons : live.lessons;
+  const schedules = preview ? previewSchedules : live.schedules;
+  const leaves = preview ? previewLeaves : live.leaves;
+  const adjustments = preview ? previewAdjustments : live.adjustments;
+  const setStudents = preview ? setPreviewStudents : live.setStudents;
+  const setEnrollments = preview ? setPreviewEnrollments : live.setEnrollments;
+  const setLessons = preview ? setPreviewLessons : live.setLessons;
+  const setSchedules = preview ? setPreviewSchedules : live.setSchedules;
+  const setLeaves = preview ? setPreviewLeaves : live.setLeaves;
+  const setAdjustments = preview ? setPreviewAdjustments : live.setAdjustments;
 
   // Schedule state
   const [currentDate, setCurrentDate] = useState(new Date());
@@ -184,68 +211,6 @@ export default function TeacherDashboard() {
     setShowAddEnrollment(false);
     setEnrollForm({ studentId: '', studentName: '', course: '', price: '', formalLessons: '1', giftedLessons: '0', isUnlimited: false });
   };
-
-  // 监听数据
-  useEffect(() => {
-    if (preview || !teacherId) return;
-    const col = (name: string) => collection(db, `${name}_${storeId}`);
-
-    const unsubStudents = onSnapshot(col('students'), snap => {
-      const map = new Map<string, Student>();
-      snap.forEach(d => { const data = d.data() as Student; if (data.teacherId === teacherId) map.set(d.id, { id: d.id, ...data }); });
-      setStudents(Array.from(map.values()));
-    });
-    const unsubEnroll = onSnapshot(col('enrollments'), snap => {
-      const map = new Map<string, Enrollment>();
-      snap.forEach(d => { const data = d.data() as Enrollment; if (data.teacherId === teacherId) map.set(d.id, { id: d.id, ...data }); });
-      setEnrollments(Array.from(map.values()));
-    });
-    const unsubLessons = onSnapshot(col('lessons'), snap => {
-      const list: LessonRecord[] = [];
-      snap.forEach(d => { const data = d.data(); if (data.teacherId === teacherId) list.push({ id: d.id, ...data } as LessonRecord); });
-      setLessons(list);
-    });
-    const unsubSched = onSnapshot(col('schedules'), snap => {
-      const list: ScheduleAppointment[] = [];
-      snap.forEach(d => { const data = d.data(); if (data.teacherId === teacherId || !data.teacherId) list.push({ id: d.id, ...data } as ScheduleAppointment); });
-      setSchedules(list);
-    });
-
-    return () => { unsubStudents(); unsubEnroll(); unsubLessons(); unsubSched(); };
-  }, [teacherId, storeId, preview]);
-
-  useEffect(() => {
-    if (preview || !teacherId) return;
-    const adjustmentsQuery = query(
-      collection(db, PAYROLL_ADJUSTMENTS_COLLECTION),
-      where('teacherId', '==', teacherId),
-    );
-    const unsub = onSnapshot(adjustmentsQuery, snap => {
-      const list: PayrollAdjustment[] = [];
-      snap.forEach(d => {
-        const item = readPayrollAdjustment(d.id, d.data() as Record<string, unknown>);
-        if (item && item.storeId === storeId) list.push(item);
-      });
-      setAdjustments(list);
-    }, err => {
-      console.warn('payroll adjustments listener failed', err);
-      setAdjustments([]);
-    });
-    return () => unsub();
-  }, [teacherId, storeId, preview]);
-
-  useEffect(() => {
-    if (preview || !showLeave || !teacherId) return;
-    const unsub = onSnapshot(collection(db, leaveCollection(storeId)), snap => {
-      const list: LeaveRecord[] = [];
-      snap.forEach(d => {
-        const data = d.data();
-        if (data.teacherId === teacherId) list.push({ id: d.id, ...data } as LeaveRecord);
-      });
-      setLeaves(list);
-    }, err => console.warn('leaves listener failed', err));
-    return () => unsub();
-  }, [showLeave, teacherId, storeId]);
 
   // 排课日期导航
   const today = formatDate(currentDate);
@@ -581,6 +546,16 @@ const daySchedules = schedules.filter(s => s.date === today);
 
   const pendingCount = lessons.filter(l => l.status === 'pending' && l.teacherId === teacherId).length;
   const pendingLeaveCount = leaves.filter(l => l.kind === 'extra' && l.status === 'pending').length;
+  const filteredStudents = students.filter(s => s.name.includes(studentSearch) && studentMatchesCategory(enrollments, s.id, studentCategory));
+  const studentPage = usePagedList(filteredStudents, `${studentSearch}|${studentCategory}`);
+  const visibleLessons = [...lessons]
+    .filter(l => lessonInCurrentView(l, periodBounds.start, periodBounds.end, showLessonHistory))
+    .sort((a, b) => b.createdAt - a.createdAt);
+  const lessonPage = usePagedList(visibleLessons, `${showLessonHistory}`);
+
+  if (!preview && live.bootstrapping) {
+    return <DashboardSkeleton title="正在加载老师看板" hint="无缓存时先显示页面轮廓，避免空白等待" />;
+  }
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -624,6 +599,11 @@ const daySchedules = schedules.filter(s => s.date === today);
       </header>
 
       <main className="max-w-6xl mx-auto px-4 py-4">
+        {!preview && live.refreshing && (
+          <div className="mb-3 rounded-xl border border-indigo-100 bg-indigo-50 px-3 py-2 text-xs text-indigo-700" data-testid="cache-refresh-banner">
+            已显示上次缓存的数据，正在后台刷新最新记录…
+          </div>
+        )}
         {/* ========== 排课 Tab ========== */}
         {tab === 'schedule' && (
           <div>
@@ -681,7 +661,6 @@ const daySchedules = schedules.filter(s => s.date === today);
               </select>
               <span className="text-xs text-slate-400 ml-auto">{filteredSchedules.length} 条</span>
             </div>
-
             {/* 课程列表 */}
             <div className="space-y-2">
               {filteredSchedules.length === 0 ? (
@@ -834,10 +813,10 @@ const daySchedules = schedules.filter(s => s.date === today);
                 <Users size={48} className="mx-auto mb-3 text-slate-200" />
                 <p className="text-sm">暂无学生，点击上方按钮添加</p>
               </div>
-            ) : students.filter(s => s.name.includes(studentSearch) && studentMatchesCategory(enrollments, s.id, studentCategory)).length === 0 ? (
+            ) : filteredStudents.length === 0 ? (
               <div className="text-center py-8 text-sm text-slate-400">没有符合筛选的学生</div>
             ) : (
-              students.filter(s => s.name.includes(studentSearch) && studentMatchesCategory(enrollments, s.id, studentCategory)).map(stu => {
+              studentPage.shown.map(stu => {
                 const listed = sortedEnrollments(enrollments.filter(e => e.studentId === stu.id && (e.status === 'active' || e.status === 'completed')));
                 return (
                   <div key={stu.id} className="bg-white rounded-xl p-4 border border-slate-200 shadow-sm">
@@ -908,6 +887,7 @@ const daySchedules = schedules.filter(s => s.date === today);
                 );
               })
             )}
+            <LoadMoreBar shown={studentPage.shown.length} total={studentPage.total} onMore={studentPage.loadMore} noun="名学生" />
           </div>
         )}
 
@@ -924,13 +904,17 @@ const daySchedules = schedules.filter(s => s.date === today);
                 本地预览，不会写入云端。按已通过消课，{preview.studentName} 剩余正式课时 {studentComputedRemaining(enrollments, lessons, preview.studentId)} 节（撤回前是 {preview.beforeRemaining} 节）。
               </div>
             )}
-            {lessons.length === 0 ? (
+            <HistoryScopeBar
+              showHistory={showLessonHistory}
+              onToggle={() => setShowLessonHistory(value => !value)}
+            />
+            {visibleLessons.length === 0 ? (
               <div className="text-center py-12 text-slate-400">
                 <BookOpen size={48} className="mx-auto mb-3 text-slate-200" />
                 <p className="text-sm">暂无消课记录</p>
               </div>
             ) : (
-              [...lessons].sort((a, b) => b.createdAt - a.createdAt).map(l => {
+              lessonPage.shown.map(l => {
                 // 实时重算课时费（不依赖 Firestore 存储的旧数据）
                 const en = enrollments.find(e => e.id === l.enrollmentId);
                 const correctAmount = (() => {
@@ -980,6 +964,7 @@ const daySchedules = schedules.filter(s => s.date === today);
                 </div>
               )})
             )}
+            <LoadMoreBar shown={lessonPage.shown.length} total={lessonPage.total} onMore={lessonPage.loadMore} noun="条消课" />
           </div>
         )}
 

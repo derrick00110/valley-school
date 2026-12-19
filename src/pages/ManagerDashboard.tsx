@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { db, APP_ID } from '../firebase';
-import { collection, onSnapshot, addDoc, updateDoc, doc, deleteDoc, setDoc, writeBatch, deleteField } from 'firebase/firestore';
+import { collection, updateDoc, doc, deleteDoc, setDoc, writeBatch, deleteField } from 'firebase/firestore';
 import { STORES, getStore } from '../config';
 import { calcLessonFee, calcUnlimitedHalfCommission, calcUpgradeForLessons, commissionRateText, getCurrentPeriodInfo, formatMoney, resolveTeacherCommission } from '../utils/commission';
 import {
@@ -31,6 +31,13 @@ import RestoreLessonButton from '../components/RestoreLessonButton';
 import { ArchiveGap, LessonPackageNote, sortedEnrollments, studentComputedRemaining, StudentCategoryFilter } from '../components/PackageDisplay';
 import ManagerLeavePanel from '../components/ManagerLeavePanel';
 import { storeMatchesFilter } from '../utils/leave';
+import { useManagerSchoolData, storesForFilter, readStoredStoreFilter, writeStoredStoreFilter } from '../data/useSchoolData';
+import { currentPeriodDateBounds, lessonInCurrentView, scheduleInCurrentView } from '../data/queries';
+import { writeCache, invalidateStoreCache, invalidatePayrollCache } from '../data/localCache';
+import DashboardSkeleton, { ListSkeleton } from '../components/DashboardSkeleton';
+import LoadMoreBar from '../components/LoadMoreBar';
+import HistoryScopeBar from '../components/HistoryScopeBar';
+import { usePagedList } from '../hooks/usePagedList';
 import {
   Music, Users, BookOpen, DollarSign, LogOut, CheckCircle, XCircle, Plus, Trash2,
   Calendar, Clock, Search, Filter, Building2, ShieldCheck, Loader2, AlertCircle, Gift, Download, BarChart3, Umbrella
@@ -41,17 +48,48 @@ type Tab = 'overview' | 'board' | 'teachers' | 'students' | 'schedule' | 'leave'
 export default function ManagerDashboard() {
   const preview = useDashboardPreview();
   const { user, logout } = useAuth();
-  const [storeFilter, setStoreFilter] = useState<string>('all');
+  const [storeFilter, setStoreFilter] = useState<string>(() => preview ? preview.storeId : readStoredStoreFilter());
   const [tab, setTab] = useState<Tab>(preview?.managerTab ?? 'overview');
+  const [showLessonHistory, setShowLessonHistory] = useState(false);
+  const [showScheduleHistory, setShowScheduleHistory] = useState(false);
+  const [selectedStudent, setSelectedStudent] = useState<string | null>(preview?.selectedStudentId ?? null);
+  const [showRevoke, setShowRevoke] = useState(false);
+  const [periodFilter, setPeriodFilter] = useState<'current' | 'all'>('current');
+
+  const periodBounds = currentPeriodDateBounds();
+  const lessonStudentIds = selectedStudent ? [selectedStudent] : [];
+  const live = useManagerSchoolData({
+    enabled: !preview,
+    storeIds: storesForFilter(storeFilter),
+    // 工资、看板、学生剩余课时、撤回都要完整消课；日常总览只拉当期。
+    fullLessons: Boolean(!preview && (showLessonHistory || tab === 'board' || tab === 'students' || tab === 'salary' || tab === 'finance' || showRevoke || periodFilter === 'all')),
+    fullSchedules: Boolean(!preview && showScheduleHistory),
+    lessonStudentIds,
+  });
 
   // Data。本地预览直接用内存里的撤回结果，不订阅 Firestore。
-  const [teachers, setTeachers] = useState<Teacher[]>(() => preview?.teachers ?? []);
-  const [students, setStudents] = useState<Student[]>(() => preview?.students ?? []);
-  const [enrollments, setEnrollments] = useState<Enrollment[]>(() => preview?.enrollments ?? []);
-  const [lessons, setLessons] = useState<LessonRecord[]>(() => preview?.lessons ?? []);
-  const [schedules, setSchedules] = useState<ScheduleAppointment[]>(() => preview?.schedules ?? []);
-  const [leaves, setLeaves] = useState<LeaveRecord[]>(() => preview?.leaves ?? []);
-  const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>(() => preview?.adjustments ?? []);
+  const [previewTeachers, setPreviewTeachers] = useState<Teacher[]>(() => preview?.teachers ?? []);
+  const [previewStudents, setPreviewStudents] = useState<Student[]>(() => preview?.students ?? []);
+  const [previewEnrollments, setPreviewEnrollments] = useState<Enrollment[]>(() => preview?.enrollments ?? []);
+  const [previewLessons, setPreviewLessons] = useState<LessonRecord[]>(() => preview?.lessons ?? []);
+  const [previewSchedules, setPreviewSchedules] = useState<ScheduleAppointment[]>(() => preview?.schedules ?? []);
+  const [previewLeaves, setPreviewLeaves] = useState<LeaveRecord[]>(() => preview?.leaves ?? []);
+  const [previewAdjustments, setPreviewAdjustments] = useState<PayrollAdjustment[]>(() => preview?.adjustments ?? []);
+
+  const teachers = preview ? previewTeachers : live.teachers;
+  const students = preview ? previewStudents : live.students;
+  const enrollments = preview ? previewEnrollments : live.enrollments;
+  const lessons = preview ? previewLessons : live.lessons;
+  const schedules = preview ? previewSchedules : live.schedules;
+  const leaves = preview ? previewLeaves : live.leaves;
+  const adjustments = preview ? previewAdjustments : live.adjustments;
+  const setTeachers = preview ? setPreviewTeachers : live.setTeachers;
+  const setStudents = preview ? setPreviewStudents : live.setStudents;
+  const setEnrollments = preview ? setPreviewEnrollments : live.setEnrollments;
+  const setLessons = preview ? setPreviewLessons : live.setLessons;
+  const setSchedules = preview ? setPreviewSchedules : live.setSchedules;
+  const setLeaves = preview ? setPreviewLeaves : live.setLeaves;
+  const setAdjustments = preview ? setPreviewAdjustments : live.setAdjustments;
 
   // Modals
   const [showAddTeacher, setShowAddTeacher] = useState(false);
@@ -72,7 +110,6 @@ export default function ManagerDashboard() {
   const [enrollmentForm, setEnrollmentForm] = useState({ studentId: '', studentName: '', course: '', courseType: 'fixed' as string, price: '', teacherId: '', storeId: 'dongguan' as string, formalLessons: '', giftedLessons: '0', isUnlimited: 'false' as string });
   const [searchTerm, setSearchTerm] = useState('');
   const [archiveCategory, setArchiveCategory] = useState<StudentCategory>('all');
-  const [selectedStudent, setSelectedStudent] = useState<string | null>(preview?.selectedStudentId ?? null);
   const [editEnrollment, setEditEnrollment] = useState<string | null>(null);
   const [editPrice, setEditPrice] = useState('');
   const [editFormal, setEditFormal] = useState('');
@@ -83,124 +120,13 @@ export default function ManagerDashboard() {
 
   // Period
   const period = getCurrentPeriodInfo();
-  const [periodFilter, setPeriodFilter] = useState<'current' | 'all'>('current');
   const [deductionForm, setDeductionForm] = useState({ teacherId: '', period: '', amount: '', note: '' });
   const [savingDeduction, setSavingDeduction] = useState(false);
-  const [showRevoke, setShowRevoke] = useState(false);
   const [revokeSeed, setRevokeSeed] = useState<string[]>([]);
 
-  // 监听所有数据（整批替换防竞态）
   useEffect(() => {
-    if (preview) return;
-    const col = (name: string, store: string) => collection(db, `${name}_${store}`);
-
-    // 老师不分店 — 整批替换
-    const unsubTeachers = onSnapshot(collection(db, 'teachers'), snap => {
-      try {
-        const list: Teacher[] = snap.docs.map(d => ({ id: d.id, ...d.data() } as Teacher));
-        setTeachers(list);
-      } catch(e) { console.warn('teachers listener error', e); }
-    }, e => console.warn('teachers listener failed', e));
-
-    const unsubs: (() => void)[] = [unsubTeachers];
-
-    unsubs.push(onSnapshot(collection(db, PAYROLL_ADJUSTMENTS_COLLECTION), snap => {
-      try {
-        const list: PayrollAdjustment[] = [];
-        snap.forEach(d => {
-          const item = readPayrollAdjustment(d.id, d.data() as Record<string, unknown>);
-          if (item) list.push(item);
-        });
-        setAdjustments(list);
-      } catch (e) { console.warn('payroll adjustments listener error', e); }
-    }, e => console.warn('payroll adjustments listener failed', e)));
-
-    // 合并两个店的数据到统一数组（key 用 storeId_docId 避免跨店同 id 覆盖）
-    const allStudents = new Map<string, Student>();
-    const allEnrollments = new Map<string, Enrollment>();
-    const allLessons = new Map<string, LessonRecord>();
-    const allLeaves = new Map<string, LeaveRecord>();
-
-    STORES.forEach(s => {
-      unsubs.push(onSnapshot(col('students', s.id), snap => {
-        try {
-          snap.docChanges().forEach(change => {
-            const d = change.doc;
-            const key = `${s.id}_${d.id}`;
-            if (change.type === 'removed') {
-              allStudents.delete(key);
-            } else {
-              allStudents.set(key, { id: d.id, storeId: s.id, ...d.data() } as Student);
-            }
-          });
-          setStudents(Array.from(allStudents.values()));
-        } catch(e) { console.warn('students listener error', e); }
-      }, e => console.warn('students listener failed', e)));
-
-      unsubs.push(onSnapshot(col('enrollments', s.id), snap => {
-        try {
-          snap.docChanges().forEach(change => {
-            const d = change.doc;
-            const key = `${s.id}_${d.id}`;
-            if (change.type === 'removed') {
-              allEnrollments.delete(key);
-            } else {
-              allEnrollments.set(key, { id: d.id, storeId: s.id, ...d.data() } as Enrollment);
-            }
-          });
-          setEnrollments(Array.from(allEnrollments.values()));
-        } catch(e) { console.warn('enrollments listener error', e); }
-      }, e => console.warn('enrollments listener failed', e)));
-
-      unsubs.push(onSnapshot(col('lessons', s.id), snap => {
-        try {
-          snap.docChanges().forEach(change => {
-            const d = change.doc;
-            const key = `${s.id}_${d.id}`;
-            if (change.type === 'removed') {
-              allLessons.delete(key);
-            } else {
-              allLessons.set(key, { id: d.id, storeId: s.id, ...d.data() } as LessonRecord);
-            }
-          });
-          setLessons(Array.from(allLessons.values()));
-        } catch(e) { console.warn('lessons listener error', e); }
-      }, e => console.warn('lessons listener failed', e)));
-
-      unsubs.push(onSnapshot(col('leaves', s.id), snap => {
-        try {
-          snap.docChanges().forEach(change => {
-            const d = change.doc;
-            const key = `${s.id}_${d.id}`;
-            if (change.type === 'removed') {
-              allLeaves.delete(key);
-            } else {
-              allLeaves.set(key, { id: d.id, storeId: s.id, ...d.data() } as LeaveRecord);
-            }
-          });
-          setLeaves(Array.from(allLeaves.values()));
-        } catch (e) { console.warn('leaves listener error', e); }
-      }, e => console.warn('leaves listener failed', e)));
-
-      unsubs.push(onSnapshot(col('schedules', s.id), snap => {
-        try {
-          snap.docChanges().forEach(change => {
-            const d = change.doc;
-            if (change.type === 'removed') {
-              // schedule state is replaced entirely below
-            }
-          });
-          const list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as ScheduleAppointment));
-          setSchedules(prev => {
-            const filtered = prev.filter(x => x.storeId !== s.id);
-            return [...filtered, ...list.map(x => ({ ...x, storeId: s.id }))];
-          });
-        } catch(e) { console.warn('schedules listener error', e); }
-      }, e => console.warn('schedules listener failed', e)));
-    });
-
-    return () => unsubs.forEach(u => u());
-  }, [preview]);
+    if (!preview) writeStoredStoreFilter(storeFilter);
+  }, [storeFilter, preview]);
 
   // 过滤
   const filteredData = <T extends { storeId?: string }>(arr: T[]) => {
@@ -220,6 +146,10 @@ export default function ManagerDashboard() {
     setStudents(prev => applyRevocationWrites({ lessons: [], students: prev, enrollments: [], adjustments: [] }, writes).students);
     setEnrollments(prev => applyRevocationWrites({ lessons: [], students: [], enrollments: prev, adjustments: [] }, writes).enrollments);
     setAdjustments(prev => applyRevocationWrites({ lessons: [], students: [], enrollments: [], adjustments: prev }, writes).adjustments);
+    if (!preview) {
+      for (const storeId of storesForFilter(storeFilter)) void invalidateStoreCache(storeId);
+      void invalidatePayrollCache();
+    }
   };
 
   // ---- 店长操作：审核消课 ----
@@ -699,6 +629,27 @@ export default function ManagerDashboard() {
   const pendingHalfCount = lessons.filter(l => l.type === 'half' && l.status === 'pending' && (storeFilter === 'all' || l.storeId === storeFilter)).length;
   const pendingLeaveCount = leaves.filter(l => l.kind === 'extra' && l.status === 'pending' && storeMatchesFilter(l.storeId, storeFilter)).length;
 
+  const filteredStudents = students.filter(s => (storeFilter === 'all' || s.storeId === storeFilter) && s.name.includes(searchTerm) && studentMatchesCategory(enrollments, s.id, archiveCategory));
+  const studentPage = usePagedList(filteredStudents, `${storeFilter}|${searchTerm}|${archiveCategory}`);
+  const visibleLessons = lessons.filter(l => {
+    const matchStore = storeFilter === 'all' || l.storeId === storeFilter;
+    const matchStatus = lessonMatchesStatusFilter(l, lessonFilter);
+    const en = enrollments.find(e => e.id === l.enrollmentId);
+    const isUnlimitedCourse = en ? en.isUnlimited === true : (l.course?.includes('钢琴') || false);
+    const matchCourse = courseFilter === 'all' || (courseFilter === 'unlimited' ? isUnlimitedCourse : !isUnlimitedCourse);
+    const matchPeriod = lessonInCurrentView(l, periodBounds.start, periodBounds.end, showLessonHistory || periodFilter === 'all');
+    return matchStore && matchStatus && matchCourse && matchPeriod;
+  }).sort((a, b) => b.createdAt - a.createdAt);
+  const lessonPage = usePagedList(visibleLessons, `${storeFilter}|${lessonFilter}|${courseFilter}|${showLessonHistory}|${periodFilter}`);
+  const visibleSchedules = schedules
+    .filter(s => (storeFilter === 'all' || s.storeId === storeFilter) && scheduleInCurrentView(s, periodBounds.start, periodBounds.end, showScheduleHistory))
+    .sort((a, b) => (b.date || '').localeCompare(a.date || '') || a.startTime.localeCompare(b.startTime));
+  const loadedStoreIds = new Set(preview ? [preview.storeId, storeFilter === 'all' ? preview.storeId : storeFilter] : live.loadedStores);
+
+  if (!preview && live.bootstrapping) {
+    return <DashboardSkeleton title="正在加载店长看板" hint="无缓存时先显示页面轮廓，避免空白等待" />;
+  }
+
   return (
     <div className="min-h-screen bg-slate-50">
       {/* Header */}
@@ -762,11 +713,25 @@ export default function ManagerDashboard() {
             ✅ {toastMsg}
           </div>
         )}
+        {!preview && live.refreshing && (
+          <div className="mb-3 rounded-xl border border-indigo-100 bg-indigo-50 px-3 py-2 text-xs text-indigo-700" data-testid="cache-refresh-banner">
+            已显示上次缓存的数据，正在后台刷新最新记录…
+          </div>
+        )}
         {/* ========== 总览 ========== */}
         {tab === 'overview' && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {storeCounts.map(s => (
+                !loadedStoreIds.has(s.id) ? (
+                  <div key={s.id} className={`bg-white rounded-2xl p-5 border shadow-sm ${s.id === 'dongguan' ? 'border-indigo-200' : 'border-emerald-200'}`} data-testid={`store-unloaded-${s.id}`}>
+                    <h3 className="font-bold text-sm flex items-center gap-1 mb-2"><Building2 size={14} /> {s.name}</h3>
+                    <p className="text-xs text-slate-500 mb-3">该门店数据尚未加载。进入该门店后才读取，避免两个店一起搬。</p>
+                    <button type="button" onClick={() => setStoreFilter(s.id)} className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-medium">
+                      加载{s.shortName}店
+                    </button>
+                  </div>
+                ) : (
                 <div key={s.id} className={`bg-white rounded-2xl p-5 border shadow-sm ${s.id === 'dongguan' ? 'border-indigo-200' : 'border-emerald-200'}`}>
                   <div className="flex items-center justify-between mb-3">
                     <h3 className="font-bold text-sm flex items-center gap-1"><Building2 size={14} /> {s.name}</h3>
@@ -804,6 +769,7 @@ export default function ManagerDashboard() {
                     </div>
                   )}
                 </div>
+                )
               ))}
             </div>
 
@@ -929,8 +895,9 @@ export default function ManagerDashboard() {
             <div className="mb-3">
               <StudentCategoryFilter value={archiveCategory} onChange={setArchiveCategory} />
             </div>
+            {!preview && !live.historyLessonsReady ? <ListSkeleton rows={5} /> : (
             <div className="space-y-2">
-              {students.filter(s => (storeFilter === 'all' || s.storeId === storeFilter) && s.name.includes(searchTerm) && studentMatchesCategory(enrollments, s.id, archiveCategory)).map(stu => (
+              {studentPage.shown.map(stu => (
                 <div key={stu.id} onClick={() => setSelectedStudent(stu.id)} className="bg-white rounded-xl p-4 border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition-colors">
                   <div className="flex items-center justify-between">
                     <div>
@@ -987,17 +954,27 @@ export default function ManagerDashboard() {
                   </div>
                 </div>
               ))}
+              <LoadMoreBar shown={studentPage.shown.length} total={studentPage.total} onMore={studentPage.loadMore} noun="名学生" />
             </div>
+            )}
           </div>
         )}
 
         {/* ========== 排课总览 ========== */}
         {tab === 'schedule' && (
           <div>
-            <h2 className="font-bold text-sm mb-4">排课总览（最近5条）</h2>
-            {schedules.length === 0 && <p className="text-xs text-slate-400 py-8 text-center">暂无排课数据</p>}
+            <h2 className="font-bold text-sm mb-4">排课总览</h2>
+            <HistoryScopeBar
+              showHistory={showScheduleHistory}
+              onToggle={() => setShowScheduleHistory(value => !value)}
+              historyLabel="查看历史排课"
+              currentLabel="只看当期排课"
+              hint={showScheduleHistory ? '已加载更早周期的排课' : '默认只拉当前考核周期的排课'}
+              loading={!preview && showScheduleHistory && !live.historySchedulesReady}
+            />
+            {visibleSchedules.length === 0 && <p className="text-xs text-slate-400 py-8 text-center">暂无排课数据</p>}
             <div className="space-y-2">
-              {schedules.slice(0, 5).sort((a, b) => a.startTime.localeCompare(b.startTime)).map(s => (
+              {visibleSchedules.slice(0, 20).map(s => (
                 <div key={s.id} className={`bg-white rounded-xl p-3 border shadow-sm ${s.checkedIn ? 'border-green-200' : 'border-slate-200'}`}>
                   <div className="flex items-center justify-between">
                     <div className="space-y-1">
@@ -1007,7 +984,7 @@ export default function ManagerDashboard() {
                         <span className="text-xs text-slate-400">{s.course}</span>
                       </div>
                       <div className="flex items-center gap-3 text-xs text-slate-500">
-                        <span>👤 {(teachers.find(t => t.id === s.teacherId)?.name) || s.teacherName || '未知老师'}</span>
+                        <span>👤 {(teachers.find(t => t.id === s.teacherId)?.name) || '未知老师'}</span>
                         <span>📅 {s.date || '未设置日期'}</span>
                         <span>🏫 {s.room || '未指定教室'}</span>
                         <span className={`text-[10px] px-1.5 py-0.5 rounded ${s.storeId === 'dongguan' ? 'bg-indigo-50 text-indigo-600' : 'bg-emerald-50 text-emerald-600'}`}>
@@ -1061,8 +1038,13 @@ export default function ManagerDashboard() {
                 <option value="revoked">已撤回</option>
                 <option value="rejected">已拒绝</option>
               </select>
-              <span className="text-xs text-slate-400">{lessons.filter(l => (storeFilter === 'all' || l.storeId === storeFilter)).length} 条</span>
+              <span className="text-xs text-slate-400">{visibleLessons.length} 条</span>
             </div>
+            <HistoryScopeBar
+              showHistory={showLessonHistory || periodFilter === 'all'}
+              onToggle={() => setShowLessonHistory(value => !value)}
+              loading={!preview && (showLessonHistory || periodFilter === 'all') && !live.historyLessonsReady}
+            />
             <div className="space-y-2">
               {lessons.some(l => (storeFilter === 'all' || l.storeId === storeFilter) && isRevokedLesson(l)) && (
                 <div className="mb-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 leading-5">
@@ -1074,16 +1056,7 @@ export default function ManagerDashboard() {
                   本地预览，不会写入云端。按已通过消课，{preview.studentName} 剩余正式课时 {studentComputedRemaining(enrollments, lessons, preview.studentId)} 节（撤回前是 {preview.beforeRemaining} 节）。
                 </div>
               )}
-              {lessons.filter(l => {
-                const matchStore = storeFilter === 'all' || l.storeId === storeFilter;
-                const matchStatus = lessonMatchesStatusFilter(l, lessonFilter);
-                // 判断是否无限课时课程（通过 enrollment 关联）
-                const en = enrollments.find(e => e.id === l.enrollmentId);
-                const isUnlimitedCourse = en ? en.isUnlimited === true : (l.course?.includes('钢琴') || false);
-                const matchCourse = courseFilter === 'all' || (courseFilter === 'unlimited' ? isUnlimitedCourse : !isUnlimitedCourse);
-                return matchStore && matchStatus && matchCourse;
-              })
-                .sort((a, b) => b.createdAt - a.createdAt).map(l => {
+              {lessonPage.shown.map(l => {
                 // 实时重算课时费（不依赖 Firestore 存储的旧数据）
                 const lessonTeacher = teachers.find(t => t.id === l.teacherId);
                 const en = enrollments.find(e => e.id === l.enrollmentId);
@@ -1155,12 +1128,13 @@ export default function ManagerDashboard() {
                   </div>
                 </div>
               )})}
+              <LoadMoreBar shown={lessonPage.shown.length} total={lessonPage.total} onMore={lessonPage.loadMore} noun="条消课" />
             </div>
           </div>
         )}
 
         {/* ========== 数据看板（只读） ========== */}
-        {tab === 'board' && (
+        {tab === 'board' && (!preview && !live.historyLessonsReady ? <ListSkeleton rows={6} /> : (
           <DataBoard
             teachers={teachers}
             enrollments={enrollments}
@@ -1169,10 +1143,10 @@ export default function ManagerDashboard() {
             storeFilter={storeFilter}
             onStoreFilter={setStoreFilter}
           />
-        )}
+        ))}
 
         {/* ========== 薪资结算 ========== */}
-        {tab === 'salary' && (
+        {tab === 'salary' && (!preview && !live.historyLessonsReady ? <ListSkeleton rows={6} /> : (
           <div>
             {preview && (
               <div data-testid="preview-banner" className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 leading-5">
@@ -1340,7 +1314,7 @@ export default function ManagerDashboard() {
               ))}
             </div>
           </div>
-        )}
+        ))}
       </main>
 
       {/* ========== 添加老师弹窗 ========== */}

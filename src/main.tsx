@@ -27,7 +27,9 @@ const loaded = previewKind === 'revocation'
   ? import('./preview/RevocationPreviewApp')
   : previewKind === 'revoked'
     ? import('./preview/RevokedLessonPreviewApp')
-    : import('./App');
+    : previewKind === 'load'
+      ? import('./preview/LoadPreviewApp')
+      : import('./App');
 
 loaded.then(mod => {
   try {

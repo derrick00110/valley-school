@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "check": "tsx scripts/check-enrollment-balance.ts && tsx scripts/check-payroll-adjustment.ts && tsx scripts/check-lesson-revocation.ts"
+    "check": "tsx scripts/check-enrollment-balance.ts && tsx scripts/check-payroll-adjustment.ts && tsx scripts/check-lesson-revocation.ts && tsx scripts/check-load-scope.ts"
   },
   "dependencies": {
     "firebase": "^10.14.1",
